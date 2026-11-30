@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { CheckCircle2, Printer, Save, AlertCircle, Lock, Building2, RotateCcw, Edit3, X } from 'lucide-react';
+import { CheckCircle2, Printer, Save, AlertCircle, Lock, Building2, RotateCcw, Edit3, X, Trash2 } from 'lucide-react';
 import { supabase } from '../supabase';
 import { useAuth } from '../AuthContext';
 import toast from 'react-hot-toast';
@@ -93,6 +93,7 @@ export default function InvoiceGenerator() {
 
   const [productSearch, setProductSearch] = useState('');
   const [showProductDropdown, setShowProductDropdown] = useState(false);
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [manualItems, setManualItems] = useState<any[]>([]);
   const [manualDesc, setManualDesc] = useState('');
   const [manualQty, setManualQty] = useState(0);
@@ -107,6 +108,9 @@ export default function InvoiceGenerator() {
     ? 'sales_agent' 
     : user?.role;
   const isStaticRole = userRole === 'sales_rep' || userRole === 'sales_agent';
+  const isSalesUser = !isAdmin;
+  const isSalesAgentEditing = Boolean(editingInvoiceId || editId) && userRole === 'sales_agent' && !isAdmin;
+  const isProductNameLocked = isSalesUser || isSalesAgentEditing;
 
   const staticAccounts = useMemo(() => {
     return getStaticAccountsForRole(userRole, companySettings?.paymentAccounts);
@@ -417,7 +421,17 @@ export default function InvoiceGenerator() {
           setCurrency(invToEdit.currency || 'NGN');
           setVatRate(Number(invToEdit.vat_rate || 0));
           setNotes(invToEdit.proof_note || '');
-          setManualItems(Array.isArray(invToEdit.items) ? invToEdit.items : []);
+          const loadedItems = Array.isArray(invToEdit.items)
+            ? invToEdit.items.map((item: any, idx: number) => ({
+                ...item,
+                id: item.id ? `${item.id}_${idx}` : `existing_${idx}_${Date.now()}`,
+                qty: Number(item.qty ?? 0),
+                price: Number(item.price ?? 0),
+                description: item.description || '',
+                isExisting: true
+              }))
+            : [];
+          setManualItems(loadedItems);
           setRawInput('');
           setItemOverrides({});
           setDeletedItems(new Set());
@@ -517,6 +531,30 @@ export default function InvoiceGenerator() {
     });
   }, [rawInput]);
 
+  const handleRemoveItem = (itemId: string) => {
+    setManualItems(prev => prev.filter(item => item.id !== itemId));
+    setDeletedItems(prev => {
+      const next = new Set(prev);
+      next.add(itemId);
+      return next;
+    });
+    setItemOverrides(prev => {
+      if (!(itemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    setSavedDocId(null);
+    toast.success('Product removed from invoice');
+  };
+
+  const handleUpdateItemQty = (itemId: string, rawVal: string) => {
+    const parsed = parseInt(rawVal, 10);
+    const nextQty = Number.isNaN(parsed) ? 0 : Math.max(0, parsed);
+    setItemOverrides(prev => ({ ...prev, [itemId]: { ...prev[itemId], qty: nextQty } }));
+    setSavedDocId(null);
+  };
+
   const allItems = useMemo(() => {
     return [...parsedItems, ...manualItems]
       .filter(item => !deletedItems.has(item.id))
@@ -524,7 +562,9 @@ export default function InvoiceGenerator() {
         const override = itemOverrides[item.id] || {};
         const qty = override.qty !== undefined ? override.qty : item.qty;
         const price = override.price !== undefined ? override.price : item.price;
-        const description = override.description !== undefined ? override.description : item.description;
+        const description = isProductNameLocked
+          ? item.description
+          : (override.description !== undefined ? override.description : item.description);
         return {
           ...item,
           description,
@@ -534,7 +574,7 @@ export default function InvoiceGenerator() {
           displayId: (index + 1).toString().padStart(2, '0')
         };
       });
-  }, [parsedItems, manualItems, itemOverrides, deletedItems]);
+  }, [parsedItems, manualItems, itemOverrides, deletedItems, isProductNameLocked]);
 
   const hasBelowWholesalePrice = useMemo(() => {
     const isRep = isSalesRep || user?.role === 'sales_rep';
@@ -590,6 +630,19 @@ export default function InvoiceGenerator() {
     if (allItems.some(item => !item.qty || item.qty <= 0)) {
       toast.error('Please enter a quantity greater than 0 for all items.');
       return false;
+    }
+
+    if (isSalesUser) {
+      const validProductNames = new Set(products.map(p => (p.name || '').trim().toLowerCase()));
+      const invalidItem = allItems.find(item => {
+        if (editingInvoiceId && item.isExisting) return false;
+        const descLower = (item.description || '').trim().toLowerCase();
+        return !validProductNames.has(descLower);
+      });
+      if (invalidItem) {
+        toast.error(`"${invalidItem.description}" is not in the Knowledge Bank. Please select products only from the Knowledge Bank list.`);
+        return false;
+      }
     }
 
     const isRep = isSalesRep || user?.role === 'sales_rep';
@@ -826,7 +879,9 @@ export default function InvoiceGenerator() {
                     Editing Unpaid Invoice: {invoiceNumber}
                   </h3>
                   <p className="text-xs text-amber-800 mt-0.5 leading-relaxed">
-                    You can update details, items, or shipping. Changes will update the existing invoice.
+                    {isProductNameLocked
+                      ? 'You can update item quantities, delete existing products, or add products from the Knowledge Bank. Product names are locked.'
+                      : 'You can update details, items, or shipping. Changes will update the existing invoice.'}
                   </p>
                 </div>
               </div>
@@ -837,6 +892,82 @@ export default function InvoiceGenerator() {
               >
                 Cancel
               </button>
+            </div>
+          )}
+
+          {/* Invoice Items Manager (mobile & desktop friendly, prominent when editing or when items exist) */}
+          {allItems.length > 0 && (
+            <div className='bg-white p-4 sm:p-5 rounded-md border border-gray-200 shadow-sm shrink-0'>
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h2 className='text-sm font-semibold uppercase tracking-wider text-gray-600'>
+                  {editingInvoiceId ? `Existing Invoice Items (${allItems.length})` : `Added Items (${allItems.length})`}
+                </h2>
+                {isProductNameLocked && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                    <Lock className="w-2.5 h-2.5" />
+                    Names Locked
+                  </span>
+                )}
+              </div>
+              <div className="space-y-2.5 max-h-72 overflow-y-auto pr-0.5">
+                {allItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-3 rounded-md border border-gray-200 bg-gray-50/70 flex flex-col gap-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-mono font-bold text-gray-400">#{item.displayId}</span>
+                          {isProductNameLocked ? (
+                            <p className="text-sm font-semibold text-gray-900 break-words flex items-center gap-1.5">
+                              <span>{item.description}</span>
+                              <Lock className="w-3 h-3 text-gray-400 shrink-0" aria-label="Product name locked" />
+                            </p>
+                          ) : (
+                            <input
+                              type="text"
+                              value={item.description}
+                              onChange={(e) => {
+                                setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], description: e.target.value } }));
+                                setSavedDocId(null);
+                              }}
+                              className="w-full text-sm font-semibold text-gray-900 bg-white border border-gray-200 rounded px-2 py-1 outline-none focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754]"
+                            />
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveItem(item.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-red-700 bg-red-50 hover:bg-red-100 active:bg-red-200 border border-red-200 rounded-md transition-colors shrink-0"
+                        title="Delete product from invoice"
+                        aria-label={`Delete ${item.description}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 pt-1 border-t border-gray-200/70">
+                      <div className="flex items-center gap-2">
+                        <label className="text-[11px] font-bold text-gray-500 uppercase">Qty:</label>
+                        <input
+                          type="number"
+                          min="0"
+                          value={item.qty}
+                          onChange={(e) => handleUpdateItemQty(item.id, e.target.value)}
+                          className="w-20 px-2 py-1 text-sm font-semibold text-center bg-white border border-gray-300 rounded outline-none focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754]"
+                          aria-label={`Quantity for ${item.description}`}
+                        />
+                      </div>
+                      <div className="text-right">
+                        <p className="text-[11px] text-gray-500">Unit: {formatCurrency(item.price)}</p>
+                        <p className="text-xs font-bold text-[#0F5132]">Total: {formatCurrency(item.total)}</p>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -869,10 +1000,12 @@ export default function InvoiceGenerator() {
             <h2 className='text-sm font-semibold mb-3 uppercase tracking-wider text-gray-500'>1. Add Items</h2>
             <div className='grid grid-cols-12 gap-2 mb-3'>
               <div className='col-span-12 relative'>
-                <label className='block text-[10px] font-bold text-gray-500 uppercase mb-1'>Select from Price List (Optional)</label>
+                <label className='block text-[10px] font-bold text-gray-500 uppercase mb-1'>
+                  {isSalesUser ? 'Select Product from Knowledge Bank *' : 'Select from Price List (Optional)'}
+                </label>
                 <input
                   type="text"
-                  placeholder="Search and select a product..."
+                  placeholder="Search and select a product from the list..."
                   className='w-full p-2 text-sm border border-gray-300 rounded-md outline-none focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754] mb-2'
                   value={productSearch}
                   onFocus={() => setShowProductDropdown(true)}
@@ -883,7 +1016,7 @@ export default function InvoiceGenerator() {
                   onBlur={() => setTimeout(() => setShowProductDropdown(false), 200)}
                 />
                 {showProductDropdown && (
-                  <div className="absolute z-10 w-full bg-white border border-gray-300 rounded-md shadow-lg max-h-52 overflow-auto mt-[-8px]">
+                  <div className="absolute z-20 w-full bg-white border border-gray-300 rounded-md shadow-lg max-h-56 overflow-auto mt-[-8px]">
                     {products.filter(p => p.name.toLowerCase().includes(productSearch.toLowerCase())).map(p => {
                       const sym = currency === 'NGN' ? '₦' : currency === 'USD' ? '$' : currency === 'EUR' ? '€' : currency === 'GBP' ? '£' : '';
                       const isAvailable = p.available !== false;
@@ -905,6 +1038,7 @@ export default function InvoiceGenerator() {
                             });
                             return;
                           }
+                          setSelectedProductId(p.id);
                           setManualDesc(p.name);
                           setManualPrice(p.price.toString());
                           setProductSearch('');
@@ -939,14 +1073,54 @@ export default function InvoiceGenerator() {
                       </div>
                     )})}
                     {products.filter(p => p.name.toLowerCase().includes(productSearch.toLowerCase())).length === 0 && (
-                      <div className="p-3 text-sm text-gray-500 text-center">No products found</div>
+                      <div className="p-3 text-sm text-gray-500 text-center">No matching products in Knowledge Bank</div>
                     )}
                   </div>
                 )}
               </div>
               <div className='col-span-12'>
-                <label className='block text-[10px] font-bold text-gray-500 uppercase mb-1'>Item Name / Description</label>
-                <input type='text' className='w-full p-2 text-sm border border-gray-300 rounded-md outline-none focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754]' value={manualDesc} onChange={(e) => setManualDesc(e.target.value)} placeholder='e.g. Fertilizer' />
+                <label className='block text-[10px] font-bold text-gray-500 uppercase mb-1'>
+                  {isSalesUser ? 'Selected Product (From Knowledge Bank)' : 'Item Name / Description'}
+                </label>
+                {isSalesUser ? (
+                  manualDesc && selectedProductId ? (
+                    <div className="w-full p-2 text-sm border border-emerald-300 bg-emerald-50/60 text-emerald-950 rounded-md flex items-center justify-between gap-2">
+                      <span className="font-semibold flex items-center gap-1.5 min-w-0 break-words">
+                        <Lock className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        <span>{manualDesc}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedProductId(null);
+                          setManualDesc('');
+                          setManualPrice('');
+                          setManualQty(0);
+                        }}
+                        className="text-gray-500 hover:text-red-600 p-0.5 rounded shrink-0"
+                        title="Clear selected product"
+                        aria-label="Clear selected product"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="w-full p-2 text-xs text-gray-500 bg-gray-50 border border-dashed border-gray-300 rounded-md">
+                      Select a product from the Knowledge Bank list above to add it to this invoice.
+                    </div>
+                  )
+                ) : (
+                  <input
+                    type='text'
+                    className='w-full p-2 text-sm border border-gray-300 rounded-md outline-none focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754]'
+                    value={manualDesc}
+                    onChange={(e) => {
+                      setManualDesc(e.target.value);
+                      setSelectedProductId(null);
+                    }}
+                    placeholder='e.g. Fertilizer'
+                  />
+                )}
               </div>
               <div className='col-span-4'>
                 <label className='block text-[10px] font-bold text-gray-500 uppercase mb-1'>Qty</label>
@@ -967,21 +1141,40 @@ export default function InvoiceGenerator() {
               </div>
             </div>
             <button 
+              type="button"
               onClick={() => {
-                if (!manualDesc) return;
+                if (isSalesUser) {
+                  const matchedProd = products.find(
+                    p => (selectedProductId && p.id === selectedProductId) || (p.name || '').trim().toLowerCase() === manualDesc.trim().toLowerCase()
+                  );
+                  if (!matchedProd) {
+                    toast.error('Please select a valid product from the Knowledge Bank list.');
+                    return;
+                  }
+                  if (matchedProd.available === false) {
+                    toast.error(`"${matchedProd.name}" is currently Out of Stock / Unavailable!`);
+                    return;
+                  }
+                }
+                if (!manualDesc.trim()) return;
                 if (!manualQty || manualQty <= 0) {
                   toast.error('Please enter a quantity greater than 0.');
                   return;
                 }
                 const qty = manualQty;
                 const price = parseFloat(manualPrice) || 0;
-                setManualItems([...manualItems, { id: `m-${Date.now()}`, qty: qty, description: manualDesc, price: price, total: qty * price, isManual: true }]);
+                const canonicalName = isSalesUser
+                  ? (products.find(p => p.id === selectedProductId)?.name || manualDesc.trim())
+                  : manualDesc.trim();
+                setManualItems([...manualItems, { id: `m-${Date.now()}`, productId: selectedProductId || undefined, qty: qty, description: canonicalName, price: price, total: qty * price, isManual: true }]);
+                setSavedDocId(null);
+                setSelectedProductId(null);
                 setManualDesc('');
                 setManualQty(0);
                 setManualPrice('');
               }}
-              disabled={!manualDesc}
-              className='w-full bg-gray-100 text-gray-700 px-4 py-2 rounded-md font-bold text-sm flex items-center justify-center hover:bg-gray-200 transition-colors disabled:opacity-50'
+              disabled={isSalesUser ? (!selectedProductId || !manualDesc.trim()) : !manualDesc.trim()}
+              className='w-full bg-gray-100 text-gray-700 px-4 py-2 rounded-md font-bold text-sm flex items-center justify-center hover:bg-gray-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed'
             >
               Add Item
             </button>
@@ -1230,6 +1423,9 @@ export default function InvoiceGenerator() {
                   <th className='py-4 text-xs font-bold text-gray-500 uppercase text-center w-20 min-w-[5rem]'>Qty</th>
                   <th className='py-4 text-xs font-bold text-gray-500 uppercase text-right w-28 min-w-[7rem]'>Price</th>
                   <th className='py-4 text-xs font-bold text-gray-500 uppercase text-right w-32 min-w-[8rem]'>Total</th>
+                  {!isPrinting && (
+                    <th className='py-4 text-xs font-bold text-gray-500 uppercase text-center w-12 min-w-[3rem] print:hidden'>Action</th>
+                  )}
                 </tr>
               </thead>
               <tbody className='divide-y divide-gray-100'>
@@ -1237,26 +1433,25 @@ export default function InvoiceGenerator() {
                   <tr key={item.id} className="group hover:bg-gray-50 transition-colors">
                     <td className='py-4 text-gray-500 font-mono text-xs'>
                       {item.displayId}
-                      <button 
-                        onClick={() => {
-                          const newSet = new Set(deletedItems);
-                          newSet.add(item.id);
-                          setDeletedItems(newSet);
-                        }} 
-                        className="ml-2 text-red-400 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity print:hidden"
-                        title="Remove item"
-                      >
-                        ×
-                      </button>
                     </td>
                     <td className='py-4 font-medium text-[#212529]'>
-                      {isPrinting ? (
-                        <div className="w-full p-1 -ml-1 text-[#212529] font-medium">{item.description}</div>
+                      {isPrinting || isProductNameLocked ? (
+                        <div className="w-full p-1 -ml-1 text-[#212529] font-medium flex items-center gap-1.5">
+                          <span>{item.description}</span>
+                          {!isPrinting && isProductNameLocked && (
+                            <span title="Product name cannot be edited" className="inline-flex shrink-0 print:hidden">
+                              <Lock className="w-3 h-3 text-gray-400" />
+                            </span>
+                          )}
+                        </div>
                       ) : (
                         <input 
                           type="text"
                           value={item.description}
-                          onChange={(e) => setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], description: e.target.value } }))}
+                          onChange={(e) => {
+                            setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], description: e.target.value } }));
+                            setSavedDocId(null);
+                          }}
                           className="w-full bg-transparent border border-transparent hover:border-gray-200 focus:border-transparent p-1 -ml-1 focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754] focus:bg-white rounded outline-none text-[#212529] font-medium transition-all print:p-0 print:overflow-visible print:block print:m-0 print:border-none"
                         />
                       )}
@@ -1269,11 +1464,8 @@ export default function InvoiceGenerator() {
                           type="number"
                           min="0"
                           value={item.qty}
-                          onChange={(e) => {
-                            const parsed = parseInt(e.target.value, 10);
-                            setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], qty: Number.isNaN(parsed) ? 0 : Math.max(0, parsed) } }));
-                          }}
-                          className="w-16 bg-transparent border border-transparent hover:border-gray-200 focus:border-transparent p-1 focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754] focus:bg-white rounded outline-none text-center font-medium transition-all print:p-0 print:overflow-visible print:block print:m-0 print:border-none"
+                          onChange={(e) => handleUpdateItemQty(item.id, e.target.value)}
+                          className="w-16 bg-transparent border border-gray-200 hover:border-gray-300 focus:border-transparent p-1 focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754] focus:bg-white rounded outline-none text-center font-medium transition-all print:p-0 print:overflow-visible print:block print:m-0 print:border-none"
                         />
                       )}
                     </td>
@@ -1288,7 +1480,10 @@ export default function InvoiceGenerator() {
                               type="number"
                               min="0"
                               value={item.price}
-                              onChange={(e) => setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], price: parseFloat(e.target.value) || 0 } }))}
+                              onChange={(e) => {
+                                setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], price: parseFloat(e.target.value) || 0 } }));
+                                setSavedDocId(null);
+                              }}
                               className={`w-24 text-right bg-transparent border rounded p-1 outline-none transition-all ml-1 font-medium ${
                                 (() => {
                                   if (isSalesRep || user?.role === 'sales_rep') return 'border-transparent hover:border-gray-200 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754] focus:bg-white text-gray-600';
@@ -1329,10 +1524,23 @@ export default function InvoiceGenerator() {
                       </div>
                     </td>
                     <td className='py-4 text-right font-bold text-[#212529]'>{formatCurrency(item.total)}</td>
+                    {!isPrinting && (
+                      <td className='py-4 text-center print:hidden'>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveItem(item.id)}
+                          className="inline-flex items-center justify-center p-1.5 rounded-md text-red-600 bg-red-50 hover:bg-red-100 active:bg-red-200 border border-red-200 transition-colors"
+                          title="Delete product"
+                          aria-label={`Delete ${item.description}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 )) : (
                   <tr>
-                    <td colSpan={5} className="py-8 text-center text-gray-400 italic">No items added. Add items using the form to see them here.</td>
+                    <td colSpan={isPrinting ? 5 : 6} className="py-8 text-center text-gray-400 italic">No items added. Add items using the form to see them here.</td>
                   </tr>
                 )}
               </tbody>
@@ -1476,26 +1684,18 @@ export default function InvoiceGenerator() {
                   <tr key={item.id} className="group hover:bg-gray-50 transition-colors">
                     <td className='py-4 text-gray-500 font-mono text-xs'>
                       {item.displayId}
-                      <button 
-                        onClick={() => {
-                          const newSet = new Set(deletedItems);
-                          newSet.add(item.id);
-                          setDeletedItems(newSet);
-                        }} 
-                        className="ml-2 text-red-400 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity print:hidden"
-                        title="Remove item"
-                      >
-                        ×
-                      </button>
                     </td>
                     <td className='py-4 font-medium text-[#212529]'>
-                      {isPrinting ? (
+                      {isPrinting || isProductNameLocked ? (
                         <div className="w-full p-1 -ml-1 text-[#212529] font-medium">{item.description}</div>
                       ) : (
                         <input 
                           type="text"
                           value={item.description}
-                          onChange={(e) => setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], description: e.target.value } }))}
+                          onChange={(e) => {
+                            setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], description: e.target.value } }));
+                            setSavedDocId(null);
+                          }}
                           className="w-full bg-transparent border border-transparent hover:border-gray-200 focus:border-transparent p-1 -ml-1 focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754] focus:bg-white rounded outline-none text-[#212529] font-medium transition-all print:p-0 print:overflow-visible print:block print:m-0 print:border-none"
                         />
                       )}
@@ -1508,10 +1708,7 @@ export default function InvoiceGenerator() {
                           type="number"
                           min="0"
                           value={item.qty}
-                          onChange={(e) => {
-                            const parsed = parseInt(e.target.value, 10);
-                            setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], qty: Number.isNaN(parsed) ? 0 : Math.max(0, parsed) } }));
-                          }}
+                          onChange={(e) => handleUpdateItemQty(item.id, e.target.value)}
                           className="w-16 bg-transparent border border-transparent hover:border-gray-200 focus:border-transparent p-1 focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754] focus:bg-white rounded outline-none text-center font-medium transition-all print:p-0 print:overflow-visible print:block print:m-0 print:border-none"
                         />
                       )}
@@ -1526,7 +1723,10 @@ export default function InvoiceGenerator() {
                             type="number"
                             min="0"
                             value={item.price}
-                            onChange={(e) => setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], price: parseFloat(e.target.value) || 0 } }))}
+                            onChange={(e) => {
+                              setItemOverrides(prev => ({ ...prev, [item.id]: { ...prev[item.id], price: parseFloat(e.target.value) || 0 } }));
+                              setSavedDocId(null);
+                            }}
                             className="w-24 text-right bg-transparent border border-transparent hover:border-gray-200 focus:border-transparent p-1 focus:ring-2 focus:border-[#0F5132] focus:ring-1 focus:ring-[#198754] focus:bg-white rounded outline-none text-gray-600 transition-all ml-1 print:p-0 print:overflow-visible print:block print:m-0 print:border-none"
                           />
                         )}

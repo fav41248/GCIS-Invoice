@@ -14,6 +14,7 @@ export default function KnowledgeBank() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'available' | 'unavailable'>('all');
   const [activeTab, setActiveTab] = useState<'bronze' | 'silver' | 'gold'>('bronze');
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [editForm, setEditForm] = useState({ name: '', price: 0, wholesalePriceBronze: 0, wholesalePriceSilver: 0, wholesalePriceGold: 0, category: '', description: '', available: true });
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   
@@ -156,21 +157,20 @@ export default function KnowledgeBank() {
 
           supaRows.push({
             id: docId,
-            name: name.toString(),
+            name: name.toString().trim(),
             price: price,
             wholesale_price_bronze: currentTab === 'bronze' && wholesalePrice !== undefined ? wholesalePrice : 0,
             wholesale_price_silver: currentTab === 'silver' && wholesalePrice !== undefined ? wholesalePrice : 0,
             wholesale_price_gold: currentTab === 'gold' && wholesalePrice !== undefined ? wholesalePrice : 0,
             category: category,
             description: desc,
-            available: isAvail,
-            updated_at: new Date().toISOString()
+            available: isAvail
           });
         });
 
         if (supaRows.length > 0) {
           const { error: supaErr } = await supabase.from('products').upsert(supaRows);
-          if (supaErr) console.warn("Supabase import error:", supaErr);
+          if (supaErr) throw supaErr;
         }
 
       }
@@ -186,15 +186,18 @@ export default function KnowledgeBank() {
 
   const handleToggleAvailability = async (id: string, newAvailable: boolean) => {
     try {
-      await supabase.from('products').update({
-        available: newAvailable,
-        updated_at: new Date().toISOString()
-      }).eq('id', id);
+      const { error } = await supabase
+        .from('products')
+        .update({ available: newAvailable })
+        .eq('id', id);
 
+      if (error) throw error;
+
+      setProducts(prev => prev.map(p => p.id === id ? { ...p, available: newAvailable } : p));
       toast.success(newAvailable ? 'Marked as Available' : 'Marked as Out of Stock');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      toast.error('Failed to update availability');
+      toast.error('Failed to update availability: ' + (err?.message || 'Unknown error'));
     }
   };
 
@@ -202,30 +205,30 @@ export default function KnowledgeBank() {
     if (selectedIds.size === 0) return;
     try {
       const ids = Array.from(selectedIds);
-      await supabase.from('products').update({
-        available: newAvailable,
-        updated_at: new Date().toISOString()
-      }).in('id', ids);
+      const { error } = await supabase
+        .from('products')
+        .update({ available: newAvailable })
+        .in('id', ids);
 
-
+      if (error) throw error;
 
       setProducts(prev => prev.map(p => selectedIds.has(p.id) ? { ...p, available: newAvailable } : p));
       toast.success(`Marked ${ids.length} products as ${newAvailable ? 'Available' : 'Out of Stock'}`);
       setSelectedIds(new Set());
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      toast.error('Failed to update products');
+      toast.error('Failed to update products: ' + (err?.message || 'Unknown error'));
     }
   };
 
   const handleEditClick = (product: any) => {
     setEditingId(product.id);
     setEditForm({ 
-      name: product.name, 
-      price: product.price, 
-      wholesalePriceBronze: product.wholesalePriceBronze || product.wholesalePrice || 0, 
-      wholesalePriceSilver: product.wholesalePriceSilver || product.wholesalePrice || 0, 
-      wholesalePriceGold: product.wholesalePriceGold || product.wholesalePrice || 0, 
+      name: product.name || '', 
+      price: Number(product.price || 0), 
+      wholesalePriceBronze: Number(product.wholesalePriceBronze ?? product.wholesalePrice ?? 0), 
+      wholesalePriceSilver: Number(product.wholesalePriceSilver ?? product.wholesalePrice ?? 0), 
+      wholesalePriceGold: Number(product.wholesalePriceGold ?? product.wholesalePrice ?? 0), 
       category: product.category || 'General', 
       description: product.description || '',
       available: product.available !== false
@@ -233,39 +236,57 @@ export default function KnowledgeBank() {
   };
 
   const handleSaveEdit = async () => {
-    if (!editingId) return;
+    if (!editingId || isSavingEdit) return;
+    const trimmedName = editForm.name.trim();
+    if (!trimmedName) {
+      toast.error('Product name cannot be empty');
+      return;
+    }
+
+    setIsSavingEdit(true);
     try {
-      await supabase.from('products').update({
-        name: editForm.name,
-        price: editForm.price,
-        wholesale_price_bronze: editForm.wholesalePriceBronze,
-        wholesale_price_silver: editForm.wholesalePriceSilver,
-        wholesale_price_gold: editForm.wholesalePriceGold,
-        category: editForm.category,
-        description: editForm.description,
-        available: editForm.available,
-        updated_at: new Date().toISOString()
-      }).eq('id', editingId);
+      const updatePayload = {
+        name: trimmedName,
+        price: Number.isFinite(Number(editForm.price)) ? Number(editForm.price) : 0,
+        wholesale_price_bronze: Number.isFinite(Number(editForm.wholesalePriceBronze)) ? Number(editForm.wholesalePriceBronze) : 0,
+        wholesale_price_silver: Number.isFinite(Number(editForm.wholesalePriceSilver)) ? Number(editForm.wholesalePriceSilver) : 0,
+        wholesale_price_gold: Number.isFinite(Number(editForm.wholesalePriceGold)) ? Number(editForm.wholesalePriceGold) : 0,
+        category: editForm.category.trim() || 'General',
+        description: editForm.description.trim(),
+        available: editForm.available
+      };
 
+      const { data, error } = await supabase
+        .from('products')
+        .update(updatePayload)
+        .eq('id', editingId)
+        .select();
 
+      if (error) throw error;
+      if (!data || data.length === 0) {
+        throw new Error('Product record was not found or could not be updated.');
+      }
 
+      const saved = data[0];
       setProducts(prev => prev.map(p => p.id === editingId ? {
         ...p,
-        name: editForm.name,
-        price: editForm.price,
-        wholesalePriceBronze: editForm.wholesalePriceBronze,
-        wholesalePriceSilver: editForm.wholesalePriceSilver,
-        wholesalePriceGold: editForm.wholesalePriceGold,
-        category: editForm.category,
-        description: editForm.description,
-        available: editForm.available
+        name: saved.name,
+        price: Number(saved.price || 0),
+        wholesalePriceBronze: Number(saved.wholesale_price_bronze || 0),
+        wholesalePriceSilver: Number(saved.wholesale_price_silver || 0),
+        wholesalePriceGold: Number(saved.wholesale_price_gold || 0),
+        category: saved.category || 'General',
+        description: saved.description || '',
+        available: saved.available !== false
       } : p));
 
       toast.success('Product updated successfully');
       setEditingId(null);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      toast.error('Error updating product');
+      toast.error('Error updating product: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setIsSavingEdit(false);
     }
   };
 
@@ -274,9 +295,8 @@ export default function KnowledgeBank() {
   const handleDelete = async (id: string) => {
     if (!window.confirm('Are you sure you want to delete this product?')) return;
     try {
-      await supabase.from('products').delete().eq('id', id);
-
-
+      const { error } = await supabase.from('products').delete().eq('id', id);
+      if (error) throw error;
 
       setProducts(prev => prev.filter(p => p.id !== id));
       setSelectedIds(prev => {
@@ -285,9 +305,9 @@ export default function KnowledgeBank() {
         return newSet;
       });
       toast.success('Product deleted successfully');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      toast.error('Failed to delete product');
+      toast.error('Failed to delete product: ' + (err?.message || 'Unknown error'));
     }
   };
 
@@ -297,17 +317,16 @@ export default function KnowledgeBank() {
 
     try {
       const ids = Array.from(selectedIds);
-      await supabase.from('products').delete().in('id', ids);
-
-
+      const { error } = await supabase.from('products').delete().in('id', ids);
+      if (error) throw error;
 
       const idSet = new Set(ids);
       setProducts(prev => prev.filter(p => !idSet.has(p.id)));
       setSelectedIds(new Set());
       toast.success(`Deleted ${ids.length} products`);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      toast.error('Error deleting products.');
+      toast.error('Error deleting products: ' + (err?.message || 'Unknown error'));
     }
   };
 
@@ -558,8 +577,8 @@ export default function KnowledgeBank() {
                         </td>
                         {isAdmin && (
                           <td className="px-6 py-4 text-right flex justify-end gap-2">
-                            <button onClick={handleSaveEdit} className="text-green-600 hover:bg-green-50 p-2 rounded-md"><Save className="w-4 h-4" /></button>
-                            <button onClick={handleCancelEdit} className="text-gray-500 hover:bg-gray-100 p-2 rounded-md"><X className="w-4 h-4" /></button>
+                            <button type="button" onClick={handleSaveEdit} disabled={isSavingEdit} className="text-green-600 hover:bg-green-50 p-2 rounded-md disabled:opacity-50" title="Save changes"><Save className="w-4 h-4" /></button>
+                            <button type="button" onClick={handleCancelEdit} disabled={isSavingEdit} className="text-gray-500 hover:bg-gray-100 p-2 rounded-md disabled:opacity-50" title="Cancel edit"><X className="w-4 h-4" /></button>
                           </td>
                         )}
                       </>

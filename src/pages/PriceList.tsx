@@ -27,7 +27,9 @@ export default function PriceList() {
   const [wholesalePriceSilver, setWholesalePriceSilver] = useState('');
   const [wholesalePriceGold, setWholesalePriceGold] = useState('');
   const [imageUrl, setImageUrl] = useState('');
+  const [imageChanged, setImageChanged] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
 
   const [selectedCategory, setSelectedCategory] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'available' | 'unavailable'>('all');
@@ -71,9 +73,9 @@ export default function PriceList() {
             description: p.description,
             category: p.category,
             price: Number(p.price || 0),
-            wholesalePriceBronze: p.wholesale_price_bronze !== null ? Number(p.wholesale_price_bronze) : null,
-            wholesalePriceSilver: p.wholesale_price_silver !== null ? Number(p.wholesale_price_silver) : null,
-            wholesalePriceGold: p.wholesale_price_gold !== null ? Number(p.wholesale_price_gold) : null,
+            wholesalePriceBronze: p.wholesale_price_bronze != null ? Number(p.wholesale_price_bronze) : null,
+            wholesalePriceSilver: p.wholesale_price_silver != null ? Number(p.wholesale_price_silver) : null,
+            wholesalePriceGold: p.wholesale_price_gold != null ? Number(p.wholesale_price_gold) : null,
             available: p.available !== false,
             imageUrl: p.image_url || '',
             createdAt: p.created_at
@@ -106,10 +108,12 @@ export default function PriceList() {
       try {
         const result = await uploadFileToGoogleDrive(compressed.file);
         setImageUrl(result.webViewLink || result.thumbnailLink || '');
+        setImageChanged(true);
         toast.success(`Product image compressed (${compressed.savingsPercent}% saved) and uploaded to Google Drive!`);
       } catch (driveErr) {
         // Fallback to high-quality compressed image stored directly in database
         setImageUrl(compressed.dataUrl);
+        setImageChanged(true);
         toast.success(`Product image compressed (${compressed.savingsPercent}% saved) and saved securely!`);
       }
     } catch (error: any) {
@@ -121,45 +125,92 @@ export default function PriceList() {
 
   const saveItem = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving || uploadingImage) return;
+
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      toast.error('Please enter a product name');
+      return;
+    }
     const finalCategory = category.trim();
     if (!finalCategory) {
       toast.error('Please select or enter a category');
       return;
     }
+
+    const numericPrice = Number(price);
+    if (!Number.isFinite(numericPrice) || numericPrice < 0) {
+      toast.error('Please enter a valid unit price');
+      return;
+    }
+
+    const parseOptionalPrice = (val: string) => {
+      if (val === '' || val === null || val === undefined) return null;
+      const num = Number(val);
+      return Number.isFinite(num) ? num : null;
+    };
+
+    setIsSaving(true);
     try {
-      const id = editId || `item_${Date.now()}`;
-      const supaData: any = {
-        id,
-        name,
-        description,
+      const baseFields: any = {
+        name: trimmedName,
+        description: description.trim(),
         category: finalCategory,
-        price: Number(price),
+        price: numericPrice,
         available: available,
-        image_url: imageUrl.trim() || null,
-        wholesale_price_bronze: wholesalePriceBronze !== '' ? Number(wholesalePriceBronze) : null,
-        wholesale_price_silver: wholesalePriceSilver !== '' ? Number(wholesalePriceSilver) : null,
-        wholesale_price_gold: wholesalePriceGold !== '' ? Number(wholesalePriceGold) : null,
+        wholesale_price_bronze: parseOptionalPrice(wholesalePriceBronze),
+        wholesale_price_silver: parseOptionalPrice(wholesalePriceSilver),
+        wholesale_price_gold: parseOptionalPrice(wholesalePriceGold),
       };
 
-      const { error: supaErr } = await supabase.from('products').upsert(supaData);
-      if (supaErr) throw supaErr;
+      let savedRow: any = null;
 
-      // Update local state and cache immediately
+      if (editId) {
+        if (imageChanged) {
+          baseFields.image_url = imageUrl.trim() || null;
+        }
+        const { data: updatedRows, error: supaErr } = await supabase
+          .from('products')
+          .update(baseFields)
+          .eq('id', editId)
+          .select();
+
+        if (supaErr) throw supaErr;
+        if (!updatedRows || updatedRows.length === 0) {
+          throw new Error('Item could not be updated in the database.');
+        }
+        savedRow = updatedRows[0];
+      } else {
+        const newId = `item_${Date.now()}`;
+        const insertPayload = {
+          id: newId,
+          ...baseFields,
+          image_url: imageUrl.trim() || null
+        };
+        const { data: insertedRows, error: supaErr } = await supabase
+          .from('products')
+          .insert(insertPayload)
+          .select();
+
+        if (supaErr) throw supaErr;
+        savedRow = insertedRows?.[0] || insertPayload;
+      }
+
       const newItem = {
-        id,
-        name,
-        description,
-        category: finalCategory,
-        price: Number(price),
-        available,
-        imageUrl: imageUrl.trim() || '',
-        wholesalePriceBronze: supaData.wholesale_price_bronze,
-        wholesalePriceSilver: supaData.wholesale_price_silver,
-        wholesalePriceGold: supaData.wholesale_price_gold
+        id: savedRow.id,
+        name: savedRow.name,
+        description: savedRow.description || '',
+        category: savedRow.category || finalCategory,
+        price: Number(savedRow.price || 0),
+        available: savedRow.available !== false,
+        imageUrl: savedRow.image_url || '',
+        wholesalePriceBronze: savedRow.wholesale_price_bronze != null ? Number(savedRow.wholesale_price_bronze) : null,
+        wholesalePriceSilver: savedRow.wholesale_price_silver != null ? Number(savedRow.wholesale_price_silver) : null,
+        wholesalePriceGold: savedRow.wholesale_price_gold != null ? Number(savedRow.wholesale_price_gold) : null
       };
 
       setItems(prev => {
-        const existingIdx = prev.findIndex(p => p.id === id);
+        const existingIdx = prev.findIndex(p => p.id === newItem.id);
         let next;
         if (existingIdx >= 0) {
           next = [...prev];
@@ -174,6 +225,8 @@ export default function PriceList() {
       resetForm();
     } catch (error: any) {
       toast.error('Failed to save item: ' + (error.message || error));
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -209,16 +262,17 @@ export default function PriceList() {
 
   const handleEdit = (item: any) => {
     setEditId(item.id);
-    setName(item.name);
+    setName(item.name || '');
     setDescription(item.description || '');
     const itemCat = (item.category || '').trim();
     setCategory(itemCat);
     setAvailable(item.available !== false);
-    setPrice(item.price.toString());
-    setWholesalePriceBronze(item.wholesalePriceBronze?.toString() || item.wholesalePrice?.toString() || '');
-    setWholesalePriceSilver(item.wholesalePriceSilver?.toString() || item.wholesalePrice?.toString() || '');
-    setWholesalePriceGold(item.wholesalePriceGold?.toString() || item.wholesalePrice?.toString() || '');
+    setPrice(item.price != null ? String(item.price) : '0');
+    setWholesalePriceBronze(item.wholesalePriceBronze != null ? String(item.wholesalePriceBronze) : (item.wholesalePrice != null ? String(item.wholesalePrice) : ''));
+    setWholesalePriceSilver(item.wholesalePriceSilver != null ? String(item.wholesalePriceSilver) : (item.wholesalePrice != null ? String(item.wholesalePrice) : ''));
+    setWholesalePriceGold(item.wholesalePriceGold != null ? String(item.wholesalePriceGold) : (item.wholesalePrice != null ? String(item.wholesalePrice) : ''));
     setImageUrl(item.imageUrl || '');
+    setImageChanged(false);
     setIsEditing(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -234,6 +288,7 @@ export default function PriceList() {
     setWholesalePriceSilver('');
     setWholesalePriceGold('');
     setImageUrl('');
+    setImageChanged(false);
     setIsEditing(false);
   };
 
@@ -446,12 +501,12 @@ export default function PriceList() {
 
             <div className="pt-2 flex gap-3">
               {isEditing && (
-                <button type="button" onClick={resetForm} className="flex-1 bg-gray-100 text-gray-700 py-2 rounded-md font-medium hover:bg-gray-200 transition-colors text-sm">
+                <button type="button" onClick={resetForm} disabled={isSaving} className="flex-1 bg-gray-100 text-gray-700 py-2 rounded-md font-medium hover:bg-gray-200 transition-colors text-sm disabled:opacity-50">
                   Cancel
                 </button>
               )}
-              <button type="submit" className="flex-1 bg-[#198754] text-white py-2 rounded-md font-medium hover:bg-[#0F5132] transition-colors text-sm shadow-sm">
-                {isEditing ? 'Update Item' : 'Save Item'}
+              <button type="submit" disabled={isSaving || uploadingImage} className="flex-1 bg-[#198754] text-white py-2 rounded-md font-medium hover:bg-[#0F5132] transition-colors text-sm shadow-sm disabled:opacity-50 disabled:cursor-not-allowed">
+                {isSaving ? (isEditing ? 'Updating...' : 'Saving...') : (isEditing ? 'Update Item' : 'Save Item')}
               </button>
             </div>
           </form>
@@ -489,7 +544,7 @@ export default function PriceList() {
                   <th className="px-6 py-4 font-bold text-gray-600 cursor-pointer hover:bg-gray-100 transition-colors text-right" onClick={() => handleSort('price')}>
                     <div className="flex items-center justify-end gap-1">Unit Price <ArrowUpDown className="w-3 h-3 opacity-50" /></div>
                   </th>
-                  {isAdmin && (
+                  {(isAdmin || isStoreKeeper) && (
                     <th className="px-6 py-4 font-bold text-gray-600 text-right">Actions</th>
                   )}
                 </tr>
