@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Toaster } from 'react-hot-toast';
 import { Routes, Route, Link, useLocation, Navigate } from 'react-router-dom';
-import { LayoutDashboard, FileText, FilePlus, Users, Tag, Settings, LogOut, BookOpen, UserCog, ShieldCheck } from 'lucide-react';
+import { LayoutDashboard, FileText, FilePlus, Users, Tag, Settings, LogOut, BookOpen, UserCog, ShieldCheck, Bell } from 'lucide-react';
 import { useAuth } from './AuthContext';
+import { supabase } from './supabase';
+import { getWeekInfo } from './lib/dateUtils';
 import Dashboard from './pages/Dashboard';
 import InvoiceGenerator from './pages/InvoiceGenerator';
 import Invoices from './pages/Invoices';
@@ -20,6 +22,60 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
   const { user, isAdmin, isAuditor, isStoreKeeper, logout } = useAuth();
   const location = useLocation();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [pendingPayoutCount, setPendingPayoutCount] = useState(0);
+
+  const fetchPendingPayoutCount = useCallback(async () => {
+    if (!user || !isAdmin) {
+      setPendingPayoutCount(0);
+      return;
+    }
+    try {
+      const [{ data: invData }, { data: usersData }] = await Promise.all([
+        supabase
+          .from('invoices')
+          .select('id, created_by, issue_date, created_at, status, audit_status, profit_status')
+          .eq('status', 'paid')
+          .or('audit_status.eq.cleared,profit_status.eq.cleared'),
+        supabase.from('users').select('username, role')
+      ]);
+
+      const salesRepSet = new Set<string>();
+      (usersData || []).forEach((u: any) => {
+        if (u.role === 'sales_rep' && u.username) {
+          salesRepSet.add(u.username.toLowerCase());
+        }
+      });
+
+      const pendingAgentWeeks = new Set<string>();
+      (invData || []).forEach((inv: any) => {
+        const profitStatus = inv.profit_status || '';
+        if (profitStatus === 'paid' || profitStatus === 'confirmed' || profitStatus === 'salaried_staff') return;
+        const repKey = (inv.created_by || '').toLowerCase();
+        if (!repKey || salesRepSet.has(repKey)) return;
+        const invDate = inv.issue_date || (inv.created_at ? String(inv.created_at).slice(0, 10) : '');
+        const weekKey = getWeekInfo(invDate || new Date()).weekKey;
+        pendingAgentWeeks.add(`${weekKey}__${repKey}`);
+      });
+
+      setPendingPayoutCount(pendingAgentWeeks.size);
+    } catch {
+      // Non-blocking background check
+    }
+  }, [user, isAdmin]);
+
+  useEffect(() => {
+    if (!user || !isAdmin) return;
+    fetchPendingPayoutCount();
+    const interval = setInterval(fetchPendingPayoutCount, 30000);
+    const onRefresh = () => fetchPendingPayoutCount();
+    window.addEventListener('gcis-audit-updated', onRefresh);
+    window.addEventListener('focus', onRefresh);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('gcis-audit-updated', onRefresh);
+      window.removeEventListener('focus', onRefresh);
+    };
+  }, [user, isAdmin, location.pathname, fetchPendingPayoutCount]);
   
   const navItems = isStoreKeeper ? [
     { name: 'Price List', path: '/price-list', icon: Tag }
@@ -61,14 +117,26 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
           </div>
           <h1 className='text-base font-bold tracking-tight'>GCIS Portal</h1>
         </div>
-        <button 
-          onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-          className="p-2 bg-white/10 rounded-md hover:bg-white/20 transition-colors"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d={isMobileMenuOpen ? "M6 18L18 6M6 6l12 12" : "M4 6h16M4 12h16M4 18h16"} />
-          </svg>
-        </button>
+        <div className="flex items-center gap-2">
+          {isAdmin && pendingPayoutCount > 0 && (
+            <Link
+              to="/audit"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 bg-amber-400 text-[#0F5132] rounded-md text-xs font-black shadow-sm animate-pulse"
+              title="Sales agents cleared by Auditor awaiting payment"
+            >
+              <Bell className="w-3.5 h-3.5" />
+              <span>{pendingPayoutCount} Ready</span>
+            </Link>
+          )}
+          <button 
+            onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
+            className="p-2 bg-white/10 rounded-md hover:bg-white/20 transition-colors"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d={isMobileMenuOpen ? "M6 18L18 6M6 6l12 12" : "M4 6h16M4 12h16M4 18h16"} />
+            </svg>
+          </button>
+        </div>
       </div>
 
       {/* Sidebar Overlay (Mobile) */}
@@ -96,16 +164,29 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
         </div>
 
         <nav className="flex-1 p-4 space-y-1 overflow-y-auto">
-          {navItems.map((item) => (
-             <Link
-               key={item.path}
-               to={item.path}
-               className={`flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium transition-colors ${location.pathname === item.path ? 'bg-[#198754] text-white' : 'text-[#D1E7DD] hover:bg-[#198754]/50 hover:text-white'}`}
-             >
-               <item.icon className="w-5 h-5" />
-               {item.name}
-             </Link>
-          ))}
+          {navItems.map((item) => {
+            const showPayoutBadge = isAdmin && item.path === '/audit' && pendingPayoutCount > 0;
+            return (
+              <Link
+                key={item.path}
+                to={item.path}
+                className={`flex items-center justify-between gap-2 px-4 py-3 rounded-lg text-sm font-medium transition-colors ${location.pathname === item.path ? 'bg-[#198754] text-white' : 'text-[#D1E7DD] hover:bg-[#198754]/50 hover:text-white'}`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <item.icon className="w-5 h-5 shrink-0" />
+                  <span className="truncate">{item.name}</span>
+                </span>
+                {showPayoutBadge && (
+                  <span
+                    className="ml-auto shrink-0 px-2 py-0.5 bg-amber-400 text-[#0F5132] text-[11px] font-black rounded-full shadow-xs animate-pulse"
+                    title={`${pendingPayoutCount} cleared payout(s) awaiting Admin payment`}
+                  >
+                    {pendingPayoutCount}
+                  </span>
+                )}
+              </Link>
+            );
+          })}
         </nav>
 
         <div className="p-4 border-t border-[#198754]">

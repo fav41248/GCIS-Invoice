@@ -114,3 +114,35 @@ export const getRecentWeeksList = (count = 12): WeekInfo[] => {
   }
   return weeks;
 };
+
+/**
+ * Resolves a weekKey (e.g. '2026-W48' or 'audit_2026-W48') back to its WeekInfo
+ */
+export const getWeekInfoFromWeekKey = (rawWeekKey: string): WeekInfo | null => {
+  if (!rawWeekKey) return null;
+  const cleaned = rawWeekKey.replace(/^audit_/, '').trim();
+  const match = /^(\d{4})-W(\d{1,2})$/i.exec(cleaned);
+  if (!match) return null;
+
+  const year = parseInt(match[1], 10);
+  const weekNum = parseInt(match[2], 10);
+  if (isNaN(year) || isNaN(weekNum) || weekNum < 1 || weekNum > 53) return null;
+
+  // Jan 4 is always in ISO week 1; find Monday of week 1 then shift by (weekNum - 1) weeks
+  const week1 = getWeekInfo(new Date(year, 0, 4, 12, 0, 0));
+  const candidate = shiftWeek(week1.mondayDate, weekNum - 1);
+  if (candidate.weekKey === `${year}-W${String(weekNum).padStart(2, '0')}`) {
+    return candidate;
+  }
+
+  // Handle year-boundary ISO weeks where Monday starts in late Dec or early Jan
+  for (const offset of [-1, 1, -2, 2]) {
+    const alt = shiftWeek(candidate.mondayDate, offset);
+    if (alt.weekKey === `${year}-W${String(weekNum).padStart(2, '0')}`) {
+      return alt;
+    }
+  }
+
+  return candidate;
+};
+

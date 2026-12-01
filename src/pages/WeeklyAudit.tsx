@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { 
   ShieldCheck, 
   CheckCircle2, 
@@ -18,22 +18,56 @@ import {
   UserCheck,
   CreditCard,
   Search,
-  Filter
+  Filter,
+  Bell,
+  ArrowRight
 } from 'lucide-react';
 import { supabase } from '../supabase';
 import { useAuth } from '../AuthContext';
 import toast from 'react-hot-toast';
-import { getWeekInfo, shiftWeek, getRecentWeeksList, isDateInWeek, WeekInfo } from '../lib/dateUtils';
+import { getWeekInfo, getWeekInfoFromWeekKey, shiftWeek, getRecentWeeksList, isDateInWeek, WeekInfo } from '../lib/dateUtils';
 import { exportToCSV } from '../lib/utils';
 import { ProofViewerModal } from '../components/ProofViewerModal';
 
+// Per-invoice criteria helpers
+const isInvoicePaid = (inv: any): boolean => (inv?.status || '').toLowerCase() === 'paid';
+const hasInvoiceProof = (inv: any): boolean => Boolean(inv?.proofOfPayment && String(inv.proofOfPayment).trim().length > 0);
+const isInvoiceQualifying = (inv: any): boolean => isInvoicePaid(inv) && hasInvoiceProof(inv);
+const isInvoiceCommissionPaid = (inv: any): boolean => inv?.profitStatus === 'paid' || inv?.profitStatus === 'confirmed';
+const isInvoiceCleared = (inv: any): boolean =>
+  inv?.auditStatus === 'cleared' ||
+  inv?.profitStatus === 'cleared' ||
+  inv?.profitStatus === 'paid' ||
+  inv?.profitStatus === 'confirmed';
+
 export default function WeeklyAudit() {
   const { user, isAdmin, isAuditor } = useAuth();
+  const [searchParams] = useSearchParams();
   
-  // Current selected week
-  const [selectedWeek, setSelectedWeek] = useState<WeekInfo>(() => getWeekInfo());
-  const [selectedRep, setSelectedRep] = useState<string>('all');
+  // Current selected week (supports deep link ?week=YYYY-Www)
+  const [selectedWeek, setSelectedWeek] = useState<WeekInfo>(() => {
+    const weekParam = searchParams.get('week');
+    if (weekParam) {
+      const parsed = getWeekInfoFromWeekKey(weekParam);
+      if (parsed) return parsed;
+    }
+    return getWeekInfo();
+  });
+  const [selectedRep, setSelectedRep] = useState<string>(() => searchParams.get('rep') || 'all');
   const [searchTerm, setSearchTerm] = useState('');
+
+  // Sync when URL query params change (e.g., clicking a cleared agent from Dashboard)
+  useEffect(() => {
+    const weekParam = searchParams.get('week');
+    const repParam = searchParams.get('rep');
+    if (weekParam) {
+      const parsed = getWeekInfoFromWeekKey(weekParam);
+      if (parsed) setSelectedWeek(parsed);
+    }
+    if (repParam) {
+      setSelectedRep(repParam);
+    }
+  }, [searchParams]);
 
   // Data states
   const [invoices, setInvoices] = useState<any[]>([]);
@@ -57,15 +91,25 @@ export default function WeeklyAudit() {
   // Proof viewer modal
   const [viewingProof, setViewingProof] = useState<any>(null);
 
-  // Recent weeks for dropdown
-  const recentWeeks = useMemo(() => getRecentWeeksList(16), []);
+  // Recent weeks for dropdown (always includes currently selectedWeek if older)
+  const recentWeeks = useMemo(() => {
+    const list = getRecentWeeksList(20);
+    if (!list.some(w => w.weekKey === selectedWeek.weekKey)) {
+      return [selectedWeek, ...list];
+    }
+    return list;
+  }, [selectedWeek]);
 
-  // 1. Fetch invoices from Supabase
+  // 1. Fetch invoices from Supabase (Auditors strictly only load paid invoices)
   useEffect(() => {
     if (!user) return;
     const fetchInvoices = async () => {
       try {
-        const { data, error } = await supabase.from('invoices').select('*').order('created_at', { ascending: false });
+        let query = supabase.from('invoices').select('*').order('created_at', { ascending: false });
+        if (isAuditor) {
+          query = query.eq('status', 'paid');
+        }
+        const { data, error } = await query;
         if (error) throw error;
         const formatted = (data || []).map((inv: any) => ({
           id: inv.id,
@@ -104,7 +148,7 @@ export default function WeeklyAudit() {
       }
     };
     fetchInvoices();
-  }, [user]);
+  }, [user, isAuditor]);
 
   // 2. Fetch weekly_audits from Supabase
   useEffect(() => {
@@ -223,7 +267,66 @@ export default function WeeklyAudit() {
   const auditDocId = `audit_${selectedWeek.weekKey}`;
   const currentAudit = weeklyAudits[auditDocId];
 
-  // Rep commission breakdown enriched with per-user clearance & payout status
+  // Cross-week Admin Notification Queue: ALL sales agents cleared by Auditor who have unpaid cleared commission
+  const adminPendingPayoutQueue = useMemo(() => {
+    if (!isAdmin) return [];
+    const groups: Record<string, {
+      key: string;
+      weekKey: string;
+      weekInfo: WeekInfo;
+      username: string;
+      name: string;
+      clearedInvoiceCount: number;
+      unpaidClearedCommission: number;
+      clearedBy: string;
+      clearedAt?: string;
+      auditorNote?: string;
+    }> = {};
+
+    invoices.forEach(inv => {
+      if (!isInvoicePaid(inv) || !isInvoiceCleared(inv) || isInvoiceCommissionPaid(inv)) return;
+      if (inv.profitStatus === 'salaried_staff') return;
+      const repKey = inv.createdBy || 'Unknown';
+      const foundUser = users.find(u => u.username === repKey);
+      if (foundUser?.role === 'sales_rep') return;
+
+      const invDate = inv.issueDate || (inv.createdAt ? inv.createdAt.slice(0, 10) : '');
+      const weekInfo = getWeekInfo(invDate || new Date());
+      const groupKey = `${weekInfo.weekKey}__${repKey}`;
+      const auditDoc = weeklyAudits[`audit_${weekInfo.weekKey}`];
+      const repAudit = auditDoc?.reps?.[repKey];
+
+      if (!groups[groupKey]) {
+        groups[groupKey] = {
+          key: groupKey,
+          weekKey: weekInfo.weekKey,
+          weekInfo,
+          username: repKey,
+          name: foundUser?.name || repAudit?.name || inv.createdByEmail || repKey,
+          clearedInvoiceCount: 0,
+          unpaidClearedCommission: 0,
+          clearedBy: repAudit?.clearedBy || auditDoc?.clearedBy || 'Auditor',
+          clearedAt: repAudit?.clearedAt || auditDoc?.updated_at,
+          auditorNote: repAudit?.auditorNote || auditDoc?.auditor_note || ''
+        };
+      }
+      groups[groupKey].clearedInvoiceCount += 1;
+      groups[groupKey].unpaidClearedCommission += Number(inv.profitTotal || 0);
+    });
+
+    return Object.values(groups).sort((a, b) => {
+      // Most recently cleared first, then by weekKey desc
+      if (a.clearedAt && b.clearedAt) return b.clearedAt.localeCompare(a.clearedAt);
+      return b.weekKey.localeCompare(a.weekKey);
+    });
+  }, [isAdmin, invoices, users, weeklyAudits]);
+
+  const totalPendingPayoutAcrossAllWeeks = useMemo(
+    () => adminPendingPayoutQueue.reduce((sum, item) => sum + item.unpaidClearedCommission, 0),
+    [adminPendingPayoutQueue]
+  );
+
+  // Rep commission breakdown enriched with per-invoice partial clearance & payout metrics
   const repCommissionBreakdown = useMemo(() => {
     const map: Record<string, {
       username: string;
@@ -231,16 +334,32 @@ export default function WeeklyAudit() {
       isSalesRep: boolean;
       pricingTier: string;
       count: number;
+      qualifyingCount: number;
+      pendingQualifyingCount: number;
+      clearedCount: number;
+      clearedUnpaidCount: number;
+      paidCommissionCount: number;
+      notMeetingCriteriaCount: number;
+      missingProofCount: number;
+      unpaidClientCount: number;
       totalSales: number;
       wholesale: number;
       commission: number;
+      qualifyingCommission: number;
+      pendingQualifyingCommission: number;
+      clearedCommission: number;
+      clearedUnpaidCommission: number;
+      paidCommission: number;
       proofsCount: number;
       verifiedCount: number;
       isCleared: boolean;
+      isFullyCleared: boolean;
+      hasPendingQualifying: boolean;
       clearedAt?: string;
       clearedBy?: string;
       auditorNote?: string;
       isCommissionPaid: boolean;
+      hasUnpaidClearedCommission: boolean;
       commissionPaidAt?: string;
       commissionPaidBy?: string;
       commissionPaidNote?: string;
@@ -250,21 +369,9 @@ export default function WeeklyAudit() {
       const repKey = inv.createdBy || 'Unknown';
       if (!map[repKey]) {
         const foundUser = users.find(u => u.username === repKey);
-        const isRepStaff = foundUser?.role === 'sales_rep' || inv.repCategory === 'sales_rep';
+        const isRepStaff = foundUser?.role === 'sales_rep' || inv.repCategory === 'sales_rep' || inv.profitStatus === 'salaried_staff';
         const pricingTier = foundUser?.pricingTier || inv.pricingTier || 'bronze';
-
         const repAudit = currentAudit?.reps?.[repKey];
-        const isRepCleared = Boolean(
-          repAudit?.status === 'cleared' || 
-          repAudit?.status === 'commission_paid' || 
-          repAudit?.clearedAt ||
-          (!currentAudit?.reps && (currentAudit?.status === 'cleared' || currentAudit?.status === 'commission_paid'))
-        );
-        const isRepPaid = Boolean(
-          repAudit?.commissionStatus === 'paid' || 
-          repAudit?.status === 'commission_paid' ||
-          (!currentAudit?.reps && (currentAudit?.commissionStatus === 'paid' || currentAudit?.status === 'commission_paid'))
-        );
 
         map[repKey] = {
           username: repKey,
@@ -272,60 +379,143 @@ export default function WeeklyAudit() {
           isSalesRep: isRepStaff,
           pricingTier,
           count: 0,
+          qualifyingCount: 0,
+          pendingQualifyingCount: 0,
+          clearedCount: 0,
+          clearedUnpaidCount: 0,
+          paidCommissionCount: 0,
+          notMeetingCriteriaCount: 0,
+          missingProofCount: 0,
+          unpaidClientCount: 0,
           totalSales: 0,
           wholesale: 0,
           commission: 0,
+          qualifyingCommission: 0,
+          pendingQualifyingCommission: 0,
+          clearedCommission: 0,
+          clearedUnpaidCommission: 0,
+          paidCommission: 0,
           proofsCount: 0,
           verifiedCount: 0,
-          isCleared: isRepCleared,
+          isCleared: false,
+          isFullyCleared: false,
+          hasPendingQualifying: false,
           clearedAt: repAudit?.clearedAt || currentAudit?.clearedAt,
           clearedBy: repAudit?.clearedBy || currentAudit?.clearedBy,
           auditorNote: repAudit?.auditorNote || currentAudit?.auditorNote,
-          isCommissionPaid: isRepPaid,
+          isCommissionPaid: false,
+          hasUnpaidClearedCommission: false,
           commissionPaidAt: repAudit?.commissionPaidAt || currentAudit?.commissionPaidAt,
           commissionPaidBy: repAudit?.commissionPaidBy || currentAudit?.commissionPaidBy,
           commissionPaidNote: repAudit?.commissionPaidNote || currentAudit?.commissionPaidNote
         };
       }
-      map[repKey].count += 1;
-      map[repKey].totalSales += Number(inv.grandTotal || 0);
-      if (!map[repKey].isSalesRep) {
-        map[repKey].wholesale += Number(inv.wholesaleTotal || 0);
-        map[repKey].commission += Number(inv.profitTotal || 0);
+
+      const entry = map[repKey];
+      const comm = entry.isSalesRep ? 0 : Number(inv.profitTotal || 0);
+      const paidByClient = isInvoicePaid(inv);
+      const hasProof = hasInvoiceProof(inv);
+      const qualifies = paidByClient && hasProof;
+      const cleared = isInvoiceCleared(inv);
+      const commPaid = isInvoiceCommissionPaid(inv);
+
+      entry.count += 1;
+      entry.totalSales += Number(inv.grandTotal || 0);
+      if (!entry.isSalesRep) {
+        entry.wholesale += Number(inv.wholesaleTotal || 0);
+        entry.commission += comm;
       }
-      if (inv.proofOfPayment && inv.proofOfPayment.length > 0) map[repKey].proofsCount += 1;
-      if (inv.auditorVerified) map[repKey].verifiedCount += 1;
+      if (hasProof) entry.proofsCount += 1;
+      if (inv.auditorVerified) entry.verifiedCount += 1;
+
+      if (!paidByClient) {
+        entry.unpaidClientCount += 1;
+        entry.notMeetingCriteriaCount += 1;
+      } else if (!hasProof) {
+        entry.missingProofCount += 1;
+        entry.notMeetingCriteriaCount += 1;
+      }
+
+      if (qualifies) {
+        entry.qualifyingCount += 1;
+        entry.qualifyingCommission += comm;
+        if (!cleared) {
+          entry.pendingQualifyingCount += 1;
+          entry.pendingQualifyingCommission += comm;
+        }
+      }
+
+      if (cleared) {
+        entry.clearedCount += 1;
+        entry.clearedCommission += comm;
+        if (commPaid) {
+          entry.paidCommissionCount += 1;
+          entry.paidCommission += comm;
+        } else {
+          entry.clearedUnpaidCount += 1;
+          entry.clearedUnpaidCommission += comm;
+        }
+      }
     });
 
-    return Object.values(map).sort((a, b) => b.commission - a.commission);
+    Object.values(map).forEach(entry => {
+      entry.isCleared = entry.clearedCount > 0;
+      entry.isFullyCleared = entry.count > 0 && entry.clearedCount === entry.count;
+      entry.hasPendingQualifying = entry.pendingQualifyingCount > 0;
+      entry.hasUnpaidClearedCommission = !entry.isSalesRep && entry.clearedUnpaidCount > 0;
+      entry.isCommissionPaid = entry.clearedCount > 0 && entry.clearedUnpaidCount === 0 && (entry.isSalesRep || entry.paidCommissionCount === entry.clearedCount);
+    });
+
+    return Object.values(map).sort((a, b) => {
+      // Put agents awaiting payment or awaiting clearance at the top
+      if (a.hasUnpaidClearedCommission !== b.hasUnpaidClearedCommission) {
+        return a.hasUnpaidClearedCommission ? -1 : 1;
+      }
+      if (a.hasPendingQualifying !== b.hasPendingQualifying) {
+        return a.hasPendingQualifying ? -1 : 1;
+      }
+      return b.commission - a.commission;
+    });
   }, [allWeekInvoices, users, currentAudit]);
 
   // Aggregate user clearance & payout counts
   const clearedRepsCount = repCommissionBreakdown.filter(r => r.isCleared).length;
+  const fullyClearedRepsCount = repCommissionBreakdown.filter(r => r.isFullyCleared).length;
   const paidRepsCount = repCommissionBreakdown.filter(r => r.isCommissionPaid).length;
+  const repsReadyForPayoutCount = repCommissionBreakdown.filter(r => r.hasUnpaidClearedCommission).length;
+  const repsWithPendingQualifyingCount = repCommissionBreakdown.filter(r => r.hasPendingQualifying).length;
   const totalRepsCount = repCommissionBreakdown.length;
 
-  const isFullyCleared = totalRepsCount > 0 && clearedRepsCount === totalRepsCount;
-  const isPartiallyCleared = clearedRepsCount > 0 && clearedRepsCount < totalRepsCount;
-  const isFullyCommissionPaid = totalRepsCount > 0 && paidRepsCount === totalRepsCount;
+  const totalPendingQualifyingInvoices = repCommissionBreakdown.reduce((s, r) => s + r.pendingQualifyingCount, 0);
+  const totalPendingQualifyingCommission = repCommissionBreakdown.reduce((s, r) => s + r.pendingQualifyingCommission, 0);
+  const totalClearedInvoicesInWeek = repCommissionBreakdown.reduce((s, r) => s + r.clearedCount, 0);
+  const totalNotMeetingCriteriaInWeek = repCommissionBreakdown.reduce((s, r) => s + r.notMeetingCriteriaCount, 0);
 
-  const isCleared = isFullyCleared || currentAudit?.status === 'cleared' || currentAudit?.status === 'commission_paid';
-  const isCommissionPaid = isFullyCommissionPaid || currentAudit?.commissionStatus === 'paid' || currentAudit?.status === 'commission_paid';
+  const isFullyCleared = totalRepsCount > 0 && fullyClearedRepsCount === totalRepsCount;
+  const isPartiallyCleared = clearedRepsCount > 0 && !isFullyCleared;
+  const isFullyCommissionPaid = totalRepsCount > 0 && paidRepsCount === totalRepsCount && isFullyCleared;
+
+  const isCleared = isFullyCleared;
+  const isCommissionPaid = isFullyCommissionPaid;
 
   const clearedUnpaidCommission = repCommissionBreakdown
-    .filter(r => r.isCleared && !r.isCommissionPaid)
-    .reduce((sum, r) => sum + r.commission, 0);
+    .filter(r => r.hasUnpaidClearedCommission)
+    .reduce((sum, r) => sum + r.clearedUnpaidCommission, 0);
+
+  const clearedUnpaidInvoicesCount = repCommissionBreakdown
+    .filter(r => r.hasUnpaidClearedCommission)
+    .reduce((sum, r) => sum + r.clearedUnpaidCount, 0);
 
   // Toggle invoice individual verification match by auditor
   const handleToggleInvoiceVerified = async (inv: any) => {
     if (!isAuditor && !isAdmin) return;
 
     if (isAuditor) {
-      if ((inv.status || '').toLowerCase() !== 'paid') {
-        toast.error("Auditor cannot verify an unpaid invoice. The invoice must be marked as paid.");
+      if (!isInvoicePaid(inv)) {
+        toast.error("Auditor cannot verify an unpaid invoice.");
         return;
       }
-      if (!inv.proofOfPayment || inv.proofOfPayment.trim().length === 0) {
+      if (!hasInvoiceProof(inv)) {
         toast.error("Auditor cannot verify an invoice without visible proof of payment.");
         return;
       }
@@ -335,11 +525,10 @@ export default function WeeklyAudit() {
       const newVerified = !inv.auditorVerified;
       const auditorName = user?.name || user?.username || 'Auditor';
       
-      await supabase.from('invoices').update({
+      const { error } = await supabase.from('invoices').update({
         auditor_verified: newVerified
       }).eq('id', inv.id);
-
-
+      if (error) throw error;
 
       setInvoices(prev => prev.map(item => item.id === inv.id ? { ...item, auditorVerified: newVerified } : item));
 
@@ -357,19 +546,13 @@ export default function WeeklyAudit() {
     }
   };
 
-  // Quick helper: Auditor mark all week's invoices as verified match
+  // Quick helper: Auditor mark all qualifying week invoices as verified match
   const handleVerifyAllMatches = async () => {
     if (!isAuditor && !isAdmin) return;
     try {
-      const now = new Date().toISOString();
-      const by = user?.name || user?.username || 'Auditor';
       const toUpdate = weekInvoices.filter(i => {
         if (i.auditorVerified) return false;
-        if (isAuditor) {
-          if ((i.status || '').toLowerCase() !== 'paid') return false;
-          if (!i.proofOfPayment || i.proofOfPayment.trim().length === 0) return false;
-        }
-        return true;
+        return isInvoiceQualifying(i);
       });
 
       if (toUpdate.length === 0) {
@@ -378,78 +561,112 @@ export default function WeeklyAudit() {
       }
 
       const idsToUpdate = toUpdate.map(inv => inv.id);
-      await supabase.from('invoices').update({
+      const { error } = await supabase.from('invoices').update({
         auditor_verified: true
       }).in('id', idsToUpdate);
-
-
+      if (error) throw error;
 
       setInvoices(prev => prev.map(item => idsToUpdate.includes(item.id) ? { ...item, auditorVerified: true } : item));
-      toast.success(`All ${toUpdate.length} qualifying invoices marked as Match Verified!`);
+      toast.success(`All ${toUpdate.length} qualifying invoice(s) marked as Match Verified!`);
     } catch (err: any) {
       toast.error('Failed to verify all: ' + (err.message || 'Error'));
     }
   };
 
-  // Helper to check whether a rep (or all reps) can be cleared by auditor
+  // Non-blocking criteria check: invoices failing criteria NEVER block/delay qualifying invoices.
+  // Also strictly operates on allWeekInvoices so unpaid invoices are never exposed to the auditor.
   const getRepClearanceStatus = (repKey: string) => {
-    // Invoices for this rep in the selected week (from full raw invoices list to prevent missing unpaid invoices)
-    const repInvsRaw = invoices.filter(inv => {
-      const invDate = inv.issueDate || (inv.createdAt ? inv.createdAt.slice(0, 10) : '');
-      return isDateInWeek(invDate, selectedWeek) && (inv.createdBy || '').toLowerCase() === repKey.toLowerCase();
-    });
+    const repInvs = allWeekInvoices.filter(inv => (inv.createdBy || '').toLowerCase() === repKey.toLowerCase());
+    const qualifyingInvoices = repInvs.filter(isInvoiceQualifying);
+    const pendingQualifyingInvoices = qualifyingInvoices.filter(i => !isInvoiceCleared(i));
+    const alreadyClearedInvoices = repInvs.filter(isInvoiceCleared);
+    const missingProofInvoices = repInvs.filter(i => isInvoicePaid(i) && !hasInvoiceProof(i));
+    const unpaidClientInvoices = isAuditor ? [] : repInvs.filter(i => !isInvoicePaid(i));
+    const skippedCount = missingProofInvoices.length + unpaidClientInvoices.length;
 
-    const unpaidInvoices = repInvsRaw.filter(i => (i.status || '').toLowerCase() !== 'paid');
-    const missingProofInvoices = repInvsRaw.filter(i => !i.proofOfPayment || i.proofOfPayment.trim().length === 0);
+    const canClear = pendingQualifyingInvoices.length > 0 || alreadyClearedInvoices.length > 0;
+    const hasNewToClear = pendingQualifyingInvoices.length > 0;
+
+    let reason = '';
+    if (repInvs.length === 0) {
+      reason = 'No invoices found for this sales agent in this week.';
+    } else if (qualifyingInvoices.length === 0) {
+      reason = isAuditor
+        ? `None of the ${repInvs.length} paid invoice(s) have visible proof of payment attached yet.`
+        : `None of the ${repInvs.length} invoice(s) meet clearance criteria (must be paid with visible proof of payment).`;
+    }
 
     return {
-      totalCount: repInvsRaw.length,
-      unpaidCount: unpaidInvoices.length,
+      totalCount: repInvs.length,
+      qualifyingCount: qualifyingInvoices.length,
+      pendingQualifyingCount: pendingQualifyingInvoices.length,
+      alreadyClearedCount: alreadyClearedInvoices.length,
       missingProofCount: missingProofInvoices.length,
-      canClear: repInvsRaw.length > 0 && unpaidInvoices.length === 0 && missingProofInvoices.length === 0,
-      reason: unpaidInvoices.length > 0
-        ? `${unpaidInvoices.length} invoice(s) are unpaid. All invoices must be paid before clearance.`
-        : missingProofInvoices.length > 0
-        ? `${missingProofInvoices.length} invoice(s) have no visible proof of payment attached.`
-        : repInvsRaw.length === 0
-        ? 'No invoices found for this sales agent in this week.'
-        : ''
+      unpaidCount: unpaidClientInvoices.length,
+      skippedCount,
+      hasNewToClear,
+      canClear,
+      reason
     };
   };
 
   const getClearanceEligibility = (target: any) => {
-    if (!isAuditor) return { canClear: true, reason: '' };
-    if (!target) return { canClear: false, reason: 'No sales agent selected.' };
+    if (!target) {
+      return {
+        canClear: false,
+        hasNewToClear: false,
+        qualifyingCount: 0,
+        pendingQualifyingCount: 0,
+        alreadyClearedCount: 0,
+        skippedCount: 0,
+        reason: 'No sales agent selected.'
+      };
+    }
 
     if (target === 'all') {
       if (repCommissionBreakdown.length === 0) {
-        return { canClear: false, reason: 'No active sales agents for this week.' };
+        return {
+          canClear: false,
+          hasNewToClear: false,
+          qualifyingCount: 0,
+          pendingQualifyingCount: 0,
+          alreadyClearedCount: 0,
+          skippedCount: 0,
+          reason: 'No active sales agents for this week.'
+        };
       }
-      for (const rep of repCommissionBreakdown) {
-        const status = getRepClearanceStatus(rep.username);
-        if (!status.canClear) {
-          return {
-            canClear: false,
-            reason: `Cannot clear all: ${rep.name} (@${rep.username}) has ${status.reason.toLowerCase()}`
-          };
-        }
-      }
-      return { canClear: true, reason: '' };
+      const statuses = repCommissionBreakdown.map(rep => getRepClearanceStatus(rep.username));
+      const qualifyingCount = statuses.reduce((s, st) => s + st.qualifyingCount, 0);
+      const pendingQualifyingCount = statuses.reduce((s, st) => s + st.pendingQualifyingCount, 0);
+      const alreadyClearedCount = statuses.reduce((s, st) => s + st.alreadyClearedCount, 0);
+      const skippedCount = statuses.reduce((s, st) => s + st.skippedCount, 0);
+      const canClear = pendingQualifyingCount > 0 || alreadyClearedCount > 0;
+
+      return {
+        canClear,
+        hasNewToClear: pendingQualifyingCount > 0,
+        qualifyingCount,
+        pendingQualifyingCount,
+        alreadyClearedCount,
+        skippedCount,
+        reason: canClear
+          ? ''
+          : 'No invoices in this week meet clearance criteria (paid with visible proof of payment) yet.'
+      };
     }
 
     return getRepClearanceStatus(target.username);
   };
 
-  // Auditor Action: Clear per user or all users in week
+  // Auditor Action: Clear ONLY qualifying invoices (paid + proof) for target agent(s).
+  // Invoices that do not meet criteria remain untouched and NEVER delay qualifying ones.
   const handleClearAction = async () => {
     if (!isAuditor && !isAdmin) return;
 
-    if (isAuditor) {
-      const eligibility = getClearanceEligibility(selectedRepForAction);
-      if (!eligibility.canClear) {
-        toast.error(`Clearance blocked: ${eligibility.reason}`);
-        return;
-      }
+    const eligibility = getClearanceEligibility(selectedRepForAction);
+    if (!eligibility.canClear) {
+      toast.error(`Cannot clear yet: ${eligibility.reason}`);
+      return;
     }
 
     setIsClearing(true);
@@ -458,59 +675,98 @@ export default function WeeklyAudit() {
       const by = user?.name || user?.username || 'Auditor';
       const byUser = user?.username || 'auditor';
 
-      const repsToClear = selectedRepForAction === 'all' 
-        ? repCommissionBreakdown 
+      const candidateReps = selectedRepForAction === 'all'
+        ? repCommissionBreakdown
         : [selectedRepForAction];
 
       const updatedRepsMap: Record<string, any> = { ...(currentAudit?.reps || {}) };
+      const newlyClearedInvIds = new Set<string>();
+      let clearedAgentsCount = 0;
+      let totalSkippedCount = 0;
 
-      for (const rep of repsToClear) {
+      for (const rep of candidateReps) {
         if (!rep) continue;
         const repKey = rep.username;
         const repInvs = allWeekInvoices.filter(i => i.createdBy === repKey);
-        const repInvIds = repInvs.map(i => i.id);
 
-        if (repInvIds.length > 0) {
-          await supabase.from('invoices').update({
+        // Strictly select qualifying invoices (paid + visible proof)
+        const qualifyingInvs = repInvs.filter(isInvoiceQualifying);
+        const toNewlyClear = qualifyingInvs.filter(i => !isInvoiceCleared(i));
+        const alreadyClearedInvs = repInvs.filter(isInvoiceCleared);
+        const skippedInvs = repInvs.filter(i => !isInvoiceQualifying(i) && !isInvoiceCleared(i));
+        totalSkippedCount += skippedInvs.length;
+
+        // If this agent has no qualifying invoices at all (and none previously cleared), skip without blocking others
+        if (toNewlyClear.length === 0 && alreadyClearedInvs.length === 0) {
+          continue;
+        }
+
+        const idsToNewlyClear = toNewlyClear.map(i => i.id);
+        if (idsToNewlyClear.length > 0) {
+          const { error: invErr } = await supabase.from('invoices').update({
             audit_status: 'cleared',
             profit_status: 'cleared',
             auditor_verified: true
-          }).in('id', repInvIds);
+          }).in('id', idsToNewlyClear);
+          if (invErr) throw invErr;
+          idsToNewlyClear.forEach(id => newlyClearedInvIds.add(id));
         }
 
+        clearedAgentsCount += 1;
 
+        const allClearedForRep = [...alreadyClearedInvs, ...toNewlyClear];
+        const allClearedIds = Array.from(new Set(allClearedForRep.map(i => i.id)));
+        const clearedCommissionTotal = rep.isSalesRep
+          ? 0
+          : allClearedForRep.reduce((s, i) => s + Number(i.profitTotal || 0), 0);
+        const clearedUnpaidTotal = rep.isSalesRep
+          ? 0
+          : allClearedForRep
+              .filter(i => !isInvoiceCommissionPaid(i))
+              .reduce((s, i) => s + Number(i.profitTotal || 0), 0);
+        const hasUnpaidCleared = !rep.isSalesRep && allClearedForRep.some(i => !isInvoiceCommissionPaid(i));
 
         const existingRepAudit = updatedRepsMap[repKey] || {};
         updatedRepsMap[repKey] = {
           ...existingRepAudit,
           username: repKey,
           name: rep.name,
-          status: existingRepAudit.commissionStatus === 'paid' ? 'commission_paid' : 'cleared',
+          status: hasUnpaidCleared ? 'cleared' : (allClearedForRep.length > 0 && !rep.isSalesRep ? 'commission_paid' : 'cleared'),
           clearedAt: now,
           clearedBy: by,
           clearedByUsername: byUser,
           auditorNote: auditorNote.trim(),
-          commissionAmount: rep.commission,
-          invoiceCount: rep.count,
-          totalSales: rep.totalSales,
-          wholesaleCost: rep.wholesale,
-          commissionStatus: existingRepAudit.commissionStatus || 'unpaid'
+          clearedInvoiceIds: allClearedIds,
+          clearedCount: allClearedIds.length,
+          pendingCriteriaCount: skippedInvs.length,
+          commissionAmount: clearedCommissionTotal,
+          clearedUnpaidCommission: clearedUnpaidTotal,
+          invoiceCount: repInvs.length,
+          totalSales: allClearedForRep.reduce((s, i) => s + Number(i.grandTotal || 0), 0),
+          wholesaleCost: rep.isSalesRep ? 0 : allClearedForRep.reduce((s, i) => s + Number(i.wholesaleTotal || 0), 0),
+          commissionStatus: hasUnpaidCleared ? 'unpaid' : (existingRepAudit.commissionStatus || 'paid')
         };
       }
 
-      const allNowCleared = repCommissionBreakdown.every(r => 
-        r.isCleared || repsToClear.some(tc => tc.username === r.username)
+      if (clearedAgentsCount === 0) {
+        toast.error('No qualifying invoices were ready to clear.');
+        setIsClearing(false);
+        return;
+      }
+
+      // Check whether every invoice in the week is now cleared
+      const allWeekNowCleared = allWeekInvoices.length > 0 && allWeekInvoices.every(
+        inv => isInvoiceCleared(inv) || newlyClearedInvIds.has(inv.id)
       );
 
-      await supabase.from('weekly_audits').upsert({
+      const { error: auditErr } = await supabase.from('weekly_audits').upsert({
         week_key: auditDocId,
-        status: allNowCleared ? 'cleared' : 'partially_cleared',
+        status: allWeekNowCleared ? 'cleared' : 'partially_cleared',
         auditor_note: auditorNote.trim(),
         updated_at: now,
         reps: updatedRepsMap
       });
-
-
+      if (auditErr) throw auditErr;
 
       // Update local state immediately
       setWeeklyAudits(prev => ({
@@ -519,21 +775,15 @@ export default function WeeklyAudit() {
           ...(prev[auditDocId] || {}),
           id: auditDocId,
           week_key: auditDocId,
-          status: allNowCleared ? 'cleared' : 'partially_cleared',
+          status: allWeekNowCleared ? 'cleared' : 'partially_cleared',
           auditor_note: auditorNote.trim(),
           updated_at: now,
           reps: updatedRepsMap
         }
       }));
 
-      const allClearedInvIds = new Set<string>();
-      repsToClear.forEach(rep => {
-        if (!rep) return;
-        allWeekInvoices.filter(i => i.createdBy === rep.username).forEach(i => allClearedInvIds.add(i.id));
-      });
-
       setInvoices(prev => prev.map(inv => {
-        if (allClearedInvIds.has(inv.id)) {
+        if (newlyClearedInvIds.has(inv.id)) {
           return {
             ...inv,
             auditStatus: 'cleared',
@@ -544,10 +794,21 @@ export default function WeeklyAudit() {
         return inv;
       }));
 
-      if (selectedRepForAction === 'all') {
-        toast.success(`All active sales reps for Week ${selectedWeek.weekNum} marked as CLEARED!`);
+      // Notify Admin badge & Dashboard listeners immediately
+      window.dispatchEvent(new Event('gcis-audit-updated'));
+
+      const newlyClearedCount = newlyClearedInvIds.size;
+      if (newlyClearedCount > 0) {
+        const skippedNote = totalSkippedCount > 0
+          ? ` (${totalSkippedCount} invoice(s) not meeting criteria remained pending)`
+          : '';
+        if (selectedRepForAction === 'all') {
+          toast.success(`Cleared ${newlyClearedCount} qualifying invoice(s) across ${clearedAgentsCount} agent(s)${skippedNote}. Admin notified for payment!`);
+        } else {
+          toast.success(`Cleared ${newlyClearedCount} qualifying invoice(s) for ${selectedRepForAction?.name || selectedRepForAction?.username}${skippedNote}. Admin notified for payment!`);
+        }
       } else {
-        toast.success(`Week ${selectedWeek.weekNum} cleared for ${selectedRepForAction?.name || selectedRepForAction?.username}!`);
+        toast.success(`Auditor clearance note updated for ${selectedRepForAction === 'all' ? `Week ${selectedWeek.weekNum}` : selectedRepForAction?.name}.`);
       }
 
       setShowClearModal(false);
@@ -560,7 +821,7 @@ export default function WeeklyAudit() {
     }
   };
 
-  // Admin Action: Mark Commission Paid per user or all cleared users
+  // Admin Action: Mark Commission Paid ONLY for cleared, unpaid-commission invoices
   const handlePayoutAction = async () => {
     if (!isAdmin) return;
     setIsPayingCommission(true);
@@ -569,26 +830,37 @@ export default function WeeklyAudit() {
       const by = user?.name || user?.username || 'Admin';
 
       const repsToPay = selectedRepForAction === 'all'
-        ? repCommissionBreakdown.filter(r => r.isCleared)
+        ? repCommissionBreakdown.filter(r => r.isCleared && !r.isSalesRep)
         : [selectedRepForAction];
 
       const updatedRepsMap: Record<string, any> = { ...(currentAudit?.reps || {}) };
+      const newlyPaidInvIds = new Set<string>();
+      let paidAmountTotal = 0;
 
       for (const rep of repsToPay) {
-        if (!rep) continue;
+        if (!rep || rep.isSalesRep) continue;
         const repKey = rep.username;
         const repInvs = allWeekInvoices.filter(i => i.createdBy === repKey);
-        const repInvIds = repInvs.map(i => i.id);
 
-        if (repInvIds.length > 0) {
-          await supabase.from('invoices').update({
+        // Strictly pay ONLY invoices that have been cleared by Auditor and not yet commission-paid
+        const clearedUnpaidInvs = repInvs.filter(i => isInvoiceCleared(i) && !isInvoiceCommissionPaid(i));
+        const idsToPay = clearedUnpaidInvs.map(i => i.id);
+
+        if (idsToPay.length > 0) {
+          const { error: invErr } = await supabase.from('invoices').update({
             profit_status: 'paid'
-          }).in('id', repInvIds);
+          }).in('id', idsToPay);
+          if (invErr) throw invErr;
+
+          idsToPay.forEach(id => newlyPaidInvIds.add(id));
+          paidAmountTotal += clearedUnpaidInvs.reduce((s, i) => s + Number(i.profitTotal || 0), 0);
         }
 
-
-
         const existingRepAudit = updatedRepsMap[repKey] || {};
+        const totalClearedComm = repInvs
+          .filter(isInvoiceCleared)
+          .reduce((s, i) => s + Number(i.profitTotal || 0), 0);
+
         updatedRepsMap[repKey] = {
           ...existingRepAudit,
           username: repKey,
@@ -598,23 +870,23 @@ export default function WeeklyAudit() {
           commissionPaidAt: now,
           commissionPaidBy: by,
           commissionPaidNote: payoutRefNote.trim(),
-          commissionAmount: rep.commission
+          commissionAmount: totalClearedComm,
+          clearedUnpaidCommission: 0
         };
       }
 
-      const allNowPaid = repCommissionBreakdown.every(r => 
-        r.isCommissionPaid || repsToPay.some(tp => tp.username === r.username)
+      const allWeekPaid = allWeekInvoices.length > 0 && allWeekInvoices.every(
+        inv => isInvoiceCommissionPaid(inv) || newlyPaidInvIds.has(inv.id) || inv.profitStatus === 'salaried_staff'
       );
 
-      await supabase.from('weekly_audits').upsert({
+      const { error: auditErr } = await supabase.from('weekly_audits').upsert({
         week_key: auditDocId,
         commission_paid_note: payoutRefNote.trim(),
-        status: allNowPaid ? 'commission_paid' : 'partially_cleared',
+        status: allWeekPaid ? 'commission_paid' : 'partially_cleared',
         updated_at: now,
         reps: updatedRepsMap
       });
-
-
+      if (auditErr) throw auditErr;
 
       // Update local state immediately
       setWeeklyAudits(prev => ({
@@ -624,20 +896,14 @@ export default function WeeklyAudit() {
           id: auditDocId,
           week_key: auditDocId,
           commission_paid_note: payoutRefNote.trim(),
-          status: allNowPaid ? 'commission_paid' : 'partially_cleared',
+          status: allWeekPaid ? 'commission_paid' : 'partially_cleared',
           updated_at: now,
           reps: updatedRepsMap
         }
       }));
 
-      const allPaidInvIds = new Set<string>();
-      repsToPay.forEach(rep => {
-        if (!rep) return;
-        allWeekInvoices.filter(i => i.createdBy === rep.username).forEach(i => allPaidInvIds.add(i.id));
-      });
-
       setInvoices(prev => prev.map(inv => {
-        if (allPaidInvIds.has(inv.id)) {
+        if (newlyPaidInvIds.has(inv.id)) {
           return {
             ...inv,
             profitStatus: 'paid'
@@ -646,10 +912,17 @@ export default function WeeklyAudit() {
         return inv;
       }));
 
-      if (selectedRepForAction === 'all') {
-        toast.success(`Commissions for all cleared reps marked as PAID!`);
+      // Refresh Admin badge & Dashboard listeners immediately
+      window.dispatchEvent(new Event('gcis-audit-updated'));
+
+      if (newlyPaidInvIds.size > 0) {
+        if (selectedRepForAction === 'all') {
+          toast.success(`Paid ₦${paidAmountTotal.toLocaleString()} across ${newlyPaidInvIds.size} cleared invoice(s)!`);
+        } else {
+          toast.success(`Commission payout of ₦${paidAmountTotal.toLocaleString()} (${newlyPaidInvIds.size} cleared invoice(s)) marked as PAID for ${selectedRepForAction?.name || selectedRepForAction?.username}!`);
+        }
       } else {
-        toast.success(`Commission for ${selectedRepForAction?.name || selectedRepForAction?.username} marked as PAID!`);
+        toast.success('Payout details updated.');
       }
 
       setShowPayoutModal(false);
@@ -674,9 +947,9 @@ export default function WeeklyAudit() {
       'Sale Amount (₦)': inv.grandTotal || 0,
       'Commission / Profit (₦)': inv.profitTotal || 0,
       'Client Status': inv.status || 'unpaid',
-      'Proof Uploaded': inv.proofOfPayment ? 'YES' : 'NO',
+      'Proof Uploaded': hasInvoiceProof(inv) ? 'YES' : 'NO',
       'Auditor Verified': inv.auditorVerified ? 'VERIFIED' : 'PENDING',
-      'Auditor Clearance': isCleared ? 'CLEARED' : 'PENDING',
+      'Auditor Clearance': isInvoiceCleared(inv) ? 'CLEARED' : 'PENDING',
       'Commission Status': inv.profitStatus || 'unpaid'
     }));
 
@@ -763,6 +1036,113 @@ export default function WeeklyAudit() {
         </div>
       </div>
 
+      {/* Admin Live Notification Queue: All Cleared Sales Agents Awaiting Payment Across ALL Weeks */}
+      {isAdmin && adminPendingPayoutQueue.length > 0 && (
+        <div className="bg-gradient-to-r from-[#0F5132] to-[#198754] text-white rounded-xl border border-emerald-600 shadow-md overflow-hidden">
+          <div className="p-5 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-white/15">
+            <div className="flex items-start gap-3.5">
+              <div className="p-2.5 bg-white/15 rounded-xl shrink-0 relative">
+                <Bell className="w-6 h-6 text-white" />
+                <span className="absolute -top-1 -right-1 w-5 h-5 bg-amber-400 text-[#0F5132] text-[10px] font-black rounded-full flex items-center justify-center shadow">
+                  {adminPendingPayoutQueue.length}
+                </span>
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="bg-amber-300 text-[#0F5132] text-[10px] uppercase font-black px-2 py-0.5 rounded-full">
+                    Action Required • Auditor Cleared
+                  </span>
+                  <span className="text-xs text-emerald-100 font-semibold">
+                    {adminPendingPayoutQueue.length} Cleared Payout{adminPendingPayoutQueue.length > 1 ? 's' : ''} Ready Across All Weeks
+                  </span>
+                </div>
+                <h2 className="text-lg font-bold text-white mt-0.5">
+                  Sales Agents Cleared by Auditor — Ready for Payment
+                </h2>
+                <p className="text-xs text-emerald-100 mt-0.5">
+                  The Auditor has cleared qualifying invoices for the agent(s) below. Proceed to disburse their cleared commissions totaling{' '}
+                  <strong className="text-white font-mono text-sm">₦{totalPendingPayoutAcrossAllWeeks.toLocaleString()}</strong>.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="p-4 bg-black/10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {adminPendingPayoutQueue.map(item => {
+              const isCurrentWeek = item.weekKey === selectedWeek.weekKey;
+              const matchingRep = isCurrentWeek
+                ? repCommissionBreakdown.find(r => r.username === item.username)
+                : null;
+
+              return (
+                <div
+                  key={item.key}
+                  className="bg-white text-gray-900 rounded-lg p-3.5 shadow-sm border border-emerald-200 flex flex-col justify-between gap-2.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-bold text-sm text-gray-900 truncate">{item.name}</span>
+                        <span className="text-[11px] text-gray-500">@{item.username}</span>
+                      </div>
+                      <p className="text-[11px] font-semibold text-emerald-800 mt-0.5">
+                        {item.weekInfo.label}
+                      </p>
+                      <p className="text-[11px] text-gray-500 mt-0.5">
+                        {item.clearedInvoiceCount} cleared invoice{item.clearedInvoiceCount > 1 ? 's' : ''} • Cleared by {item.clearedBy}
+                        {item.clearedAt ? ` on ${new Date(item.clearedAt).toLocaleDateString()}` : ''}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className="text-[10px] uppercase font-bold text-purple-600 block">To Pay</span>
+                      <span className="text-base font-black font-mono text-purple-800">
+                        ₦{item.unpaidClearedCommission.toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+
+                  {item.auditorNote && (
+                    <p className="text-[11px] text-gray-600 bg-gray-50 px-2 py-1 rounded border border-gray-200 italic truncate" title={item.auditorNote}>
+                      "{item.auditorNote}"
+                    </p>
+                  )}
+
+                  <div className="flex items-center gap-2 pt-1">
+                    {isCurrentWeek && matchingRep ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedRep(item.username);
+                          setSelectedRepForAction(matchingRep);
+                          setPayoutRefNote(matchingRep.commissionPaidNote || '');
+                          setShowPayoutModal(true);
+                        }}
+                        className="w-full px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shadow-xs"
+                      >
+                        <CreditCard className="w-3.5 h-3.5" />
+                        Proceed to Pay ₦{item.unpaidClearedCommission.toLocaleString()}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedWeek(item.weekInfo);
+                          setSelectedRep(item.username);
+                        }}
+                        className="w-full px-3 py-1.5 bg-[#0F5132] hover:bg-[#198754] text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shadow-xs"
+                      >
+                        Open Week &amp; Pay
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Week Status & Action Banner */}
       <div className={`p-6 rounded-xl border shadow-sm flex flex-col md:flex-row justify-between items-start md:items-center gap-4 transition-all ${
         isFullyCommissionPaid 
@@ -780,19 +1160,19 @@ export default function WeeklyAudit() {
             </span>
             {isFullyCommissionPaid ? (
               <span className="inline-flex items-center gap-1.5 bg-emerald-600 text-white text-xs font-bold px-3 py-1 rounded-full shadow-xs">
-                <CheckCircle2 className="w-4 h-4" /> All Reps Commissions Paid
+                <CheckCircle2 className="w-4 h-4" /> All Cleared Commissions Paid
               </span>
             ) : isFullyCleared ? (
               <span className="inline-flex items-center gap-1.5 bg-blue-600 text-white text-xs font-bold px-3 py-1 rounded-full shadow-xs">
-                <ShieldCheck className="w-4 h-4" /> All Reps Cleared ({clearedRepsCount}/{totalRepsCount}) • Payout Ready
+                <ShieldCheck className="w-4 h-4" /> All Invoices Cleared ({totalClearedInvoicesInWeek}/{allWeekInvoices.length}) • Payout Ready
               </span>
             ) : isPartiallyCleared ? (
               <span className="inline-flex items-center gap-1.5 bg-indigo-600 text-white text-xs font-bold px-3 py-1 rounded-full shadow-xs">
-                <ShieldCheck className="w-4 h-4" /> Partially Cleared ({clearedRepsCount} of {totalRepsCount} Reps)
+                <ShieldCheck className="w-4 h-4" /> Partially Cleared ({totalClearedInvoicesInWeek} of {allWeekInvoices.length} Invoices)
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 bg-amber-600 text-white text-xs font-bold px-3 py-1 rounded-full shadow-xs">
-                <Clock className="w-4 h-4" /> Pending Auditor Clearance ({clearedRepsCount} of {totalRepsCount} Reps)
+                <Clock className="w-4 h-4" /> Pending Auditor Clearance ({totalPendingQualifyingInvoices} Qualifying Ready)
               </span>
             )}
           </div>
@@ -801,20 +1181,20 @@ export default function WeeklyAudit() {
             {isFullyCommissionPaid 
               ? `Week ${selectedWeek.weekNum} Commissions Fully Paid!`
               : isFullyCleared 
-              ? `Week ${selectedWeek.weekNum} All ${totalRepsCount} Sales Rep(s) Cleared by Auditor`
+              ? `Week ${selectedWeek.weekNum}: All ${totalClearedInvoicesInWeek} Invoice(s) Cleared by Auditor`
               : isPartiallyCleared
-              ? `Week ${selectedWeek.weekNum}: ${clearedRepsCount} of ${totalRepsCount} Sales Rep(s) Cleared`
+              ? `Week ${selectedWeek.weekNum}: ${totalClearedInvoicesInWeek} of ${allWeekInvoices.length} Invoice(s) Cleared`
               : `Auditor Review for Week ${selectedWeek.weekNum} in Progress`}
           </h2>
 
           <p className="text-xs opacity-80 max-w-2xl">
             {isFullyCommissionPaid 
-              ? `All sales reps' commissions for this week have been disbursed and marked as paid.`
+              ? `All sales agents' commissions for this week have been disbursed and marked as paid.`
               : isFullyCleared 
-              ? `Auditor confirmed all payment proofs for all reps. Admin can now mark commissions as paid per user or in batch.`
+              ? `Auditor confirmed payment proofs and cleared all qualifying invoices. Admin can now mark cleared commissions as paid.`
               : isPartiallyCleared
-              ? `Auditor has cleared ${clearedRepsCount} rep(s). Admin can already pay commission for cleared reps while remaining reps are reviewed.`
-              : `Auditor inspects payment proofs for each sales rep before clearing. Clearance and commission payouts can be performed per user.`}
+              ? `Auditor has cleared ${totalClearedInvoicesInWeek} qualifying invoice(s) across ${clearedRepsCount} agent(s). Admin can already pay cleared commissions while remaining pending invoices do not delay payouts.`
+              : `Qualifying invoices (paid with visible proof of payment) can be cleared immediately without being delayed by invoices still missing proof.`}
           </p>
         </div>
 
@@ -839,7 +1219,9 @@ export default function WeeklyAudit() {
                 'Wholesale Total': inv.wholesaleTotal || 0,
                 'Commission / Profit': inv.profitTotal || 0,
                 'Payment Status': inv.status,
-                'Auditor Verified': inv.auditorVerified ? 'Yes' : 'No'
+                'Auditor Verified': inv.auditorVerified ? 'Yes' : 'No',
+                'Auditor Clearance': isInvoiceCleared(inv) ? 'Cleared' : 'Pending',
+                'Commission Status': inv.profitStatus || 'unpaid'
               }));
               exportToCSV(reportRows, `GCIS_Audit_Report_${selectedWeek.weekKey}.csv`);
               toast.success(`Audit report for ${selectedWeek.label} exported successfully!`);
@@ -851,24 +1233,18 @@ export default function WeeklyAudit() {
             Download Audit Report
           </button>
 
-
-
           {/* Admin Batch Payout Button */}
-          {isAdmin && clearedRepsCount > 0 && (
+          {isAdmin && repsReadyForPayoutCount > 0 && (
             <button
               onClick={() => {
                 setSelectedRepForAction('all');
                 setPayoutRefNote(currentAudit?.commissionPaidNote || '');
                 setShowPayoutModal(true);
               }}
-              className={`px-4 py-2.5 rounded-lg text-sm font-bold flex items-center gap-2 shadow-sm transition-all ${
-                isFullyCommissionPaid 
-                  ? 'bg-emerald-700 text-white hover:bg-emerald-800'
-                  : 'bg-blue-600 text-white hover:bg-blue-700 animate-pulse'
-              }`}
+              className="px-4 py-2.5 rounded-lg text-sm font-bold flex items-center gap-2 shadow-sm transition-all bg-blue-600 text-white hover:bg-blue-700 animate-pulse"
             >
               <CreditCard className="w-4 h-4" />
-              {isFullyCommissionPaid ? 'Update Payout Details' : `Pay All Cleared (₦${clearedUnpaidCommission.toLocaleString()})`}
+              Pay Cleared (₦{clearedUnpaidCommission.toLocaleString()})
             </button>
           )}
         </div>
@@ -945,16 +1321,18 @@ export default function WeeklyAudit() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {repCommissionBreakdown.map((rep) => {
               const allProofsUploaded = rep.proofsCount === rep.count && rep.count > 0;
-              const allVerified = rep.verifiedCount === rep.count && rep.count > 0;
+              const repStatus = getRepClearanceStatus(rep.username);
 
               return (
                 <div 
                   key={rep.username} 
                   className={`p-4 rounded-xl border transition-all flex flex-col justify-between gap-3 shadow-xs ${
-                    rep.isCommissionPaid
+                    rep.isCommissionPaid && rep.isFullyCleared
                       ? 'bg-emerald-50/50 border-emerald-300'
+                      : rep.hasUnpaidClearedCommission
+                      ? 'bg-blue-50/60 border-blue-300'
                       : rep.isCleared
-                      ? 'bg-blue-50/50 border-blue-300'
+                      ? 'bg-indigo-50/40 border-indigo-200'
                       : 'bg-white border-gray-200 hover:border-gray-300'
                   }`}
                 >
@@ -988,38 +1366,54 @@ export default function WeeklyAudit() {
                           </div>
                         ) : (
                           <div>
-                            <span className="text-[10px] text-purple-600 font-bold uppercase tracking-wider block">Commission</span>
-                            <span className="text-base font-mono font-black text-purple-700">₦{rep.commission.toLocaleString()}</span>
+                            <span className="text-[10px] text-purple-600 font-bold uppercase tracking-wider block">
+                              {rep.isCleared && !rep.isFullyCleared ? 'Cleared / Total' : 'Commission'}
+                            </span>
+                            <span className="text-base font-mono font-black text-purple-700">
+                              ₦{(rep.isCleared ? rep.clearedCommission : rep.commission).toLocaleString()}
+                            </span>
+                            {rep.isCleared && rep.clearedCommission !== rep.commission && (
+                              <span className="block text-[10px] text-gray-500 font-mono">
+                                of ₦{rep.commission.toLocaleString()} total
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
                     </div>
 
-                    {/* Verification & Proof Status */}
-                    <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
+                    {/* Criteria & Clearance Breakdown Pills */}
+                    <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px]">
                       <span className={`px-2 py-0.5 rounded font-medium border ${
                         allProofsUploaded ? 'bg-green-50 text-green-800 border-green-200' : 'bg-amber-50 text-amber-800 border-amber-200'
                       }`}>
-                        {rep.proofsCount} of {rep.count} Proofs
+                        {rep.qualifyingCount} of {rep.count} Meet Criteria
                       </span>
-                      <span className={`px-2 py-0.5 rounded font-medium border ${
-                        allVerified ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-gray-50 text-gray-700 border-gray-200'
-                      }`}>
-                        {rep.verifiedCount} of {rep.count} Verified
-                      </span>
-                      {(() => {
-                        if (!isAuditor) return null;
-                        const repIssues = getRepClearanceStatus(rep.username);
-                        if (!repIssues.canClear) {
-                          return (
-                            <span className="px-2 py-0.5 rounded font-bold border bg-red-50 text-red-700 border-red-200 flex items-center gap-1">
-                              <AlertTriangle className="w-3 h-3 text-red-500" />
-                              {repIssues.missingProofCount > 0 ? `${repIssues.missingProofCount} Missing Proof` : `${repIssues.unpaidCount} Unpaid`}
-                            </span>
-                          );
-                        }
-                        return null;
-                      })()}
+
+                      {rep.clearedCount > 0 && (
+                        <span className="px-2 py-0.5 rounded font-bold border bg-emerald-50 text-emerald-800 border-emerald-200">
+                          {rep.clearedCount} Cleared
+                        </span>
+                      )}
+
+                      {rep.pendingQualifyingCount > 0 && (
+                        <span className="px-2 py-0.5 rounded font-bold border bg-blue-50 text-blue-700 border-blue-200">
+                          {rep.pendingQualifyingCount} Ready to Clear
+                        </span>
+                      )}
+
+                      {rep.missingProofCount > 0 && (
+                        <span className="px-2 py-0.5 rounded font-semibold border bg-amber-50 text-amber-700 border-amber-200 flex items-center gap-1" title="Does not delay clearing qualifying invoices">
+                          <AlertTriangle className="w-3 h-3 text-amber-500" />
+                          {rep.missingProofCount} Missing Proof (Skipped)
+                        </span>
+                      )}
+
+                      {!isAuditor && rep.unpaidClientCount > 0 && (
+                        <span className="px-2 py-0.5 rounded font-semibold border bg-gray-100 text-gray-600 border-gray-200">
+                          {rep.unpaidClientCount} Unpaid (Pending)
+                        </span>
+                      )}
                     </div>
 
                     {/* Clearance & Payout Badges */}
@@ -1027,14 +1421,21 @@ export default function WeeklyAudit() {
                       {/* Auditor Clearance Row */}
                       <div className="flex items-center justify-between text-xs">
                         <span className="text-gray-500 text-[11px]">Auditor Status:</span>
-                        {rep.isCleared ? (
+                        {rep.isFullyCleared ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded">
                             <ShieldCheck className="w-3 h-3 text-emerald-700" />
-                            Cleared by {rep.clearedBy || 'Auditor'}
+                            All {rep.clearedCount} Cleared by {rep.clearedBy || 'Auditor'}
+                          </span>
+                        ) : rep.isCleared ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-800 bg-indigo-100/80 px-2 py-0.5 rounded">
+                            <ShieldCheck className="w-3 h-3 text-indigo-700" />
+                            {rep.clearedCount}/{rep.count} Cleared ({rep.clearedBy || 'Auditor'})
                           </span>
                         ) : (
                           <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                            Pending Clearance
+                            {rep.pendingQualifyingCount > 0
+                              ? `${rep.pendingQualifyingCount} Ready to Clear`
+                              : 'Waiting for Payment Proof'}
                           </span>
                         )}
                       </div>
@@ -1051,14 +1452,14 @@ export default function WeeklyAudit() {
                           <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
                             Salaried Staff (No Commission Needed)
                           </span>
+                        ) : rep.hasUnpaidClearedCommission ? (
+                          <span className="text-[11px] font-bold text-blue-700 bg-blue-100/80 px-2 py-0.5 rounded">
+                            Ready to Pay: ₦{rep.clearedUnpaidCommission.toLocaleString()} ({rep.clearedUnpaidCount} inv)
+                          </span>
                         ) : rep.isCommissionPaid ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded">
                             <CheckCircle2 className="w-3 h-3 text-emerald-700" />
-                            Paid by {rep.commissionPaidBy || 'Admin'}
-                          </span>
-                        ) : rep.isCleared ? (
-                          <span className="text-[11px] font-bold text-blue-700 bg-blue-100/80 px-2 py-0.5 rounded">
-                            Ready for Admin Payout
+                            Paid ₦{rep.paidCommission.toLocaleString()} ({rep.paidCommissionCount} inv)
                           </span>
                         ) : (
                           <span className="text-[11px] text-gray-400">
@@ -1089,35 +1490,32 @@ export default function WeeklyAudit() {
                     </button>
 
                     <div className="flex items-center gap-1.5 ml-auto">
-                      {/* Auditor Button for this user */}
-                      {(isAuditor || isAdmin) && (() => {
-                        const repIssues = isAuditor ? getRepClearanceStatus(rep.username) : { canClear: true, missingProofCount: 0, unpaidCount: 0, totalCount: 0, reason: '' };
-                        return (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedRepForAction(rep);
-                              setAuditorNote(rep.auditorNote || '');
-                              setShowClearModal(true);
-                            }}
-                            className={`text-xs font-bold px-2.5 py-1.5 rounded flex items-center gap-1 shadow-2xs transition-all ${
-                              rep.isCleared 
-                                ? 'bg-white border border-gray-300 text-gray-700 hover:bg-gray-100'
-                                : !repIssues.canClear
-                                ? 'bg-amber-100 text-amber-800 border border-amber-300 hover:bg-amber-200'
-                                : 'bg-[#0F5132] text-white hover:bg-[#198754] active:scale-95'
-                            }`}
-                            title={!repIssues.canClear ? repIssues.reason : undefined}
-                          >
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                            {rep.isCleared 
-                              ? 'Edit Note' 
-                              : !repIssues.canClear
-                              ? 'Inspect to Clear'
-                              : rep.isSalesRep ? 'Clear Proofs' : 'Clear Agent'}
-                          </button>
-                        );
-                      })()}
+                      {/* Auditor Clear Button for this user */}
+                      {(isAuditor || isAdmin) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedRepForAction(rep);
+                            setAuditorNote(rep.auditorNote || '');
+                            setShowClearModal(true);
+                          }}
+                          className={`text-xs font-bold px-2.5 py-1.5 rounded flex items-center gap-1 shadow-2xs transition-all ${
+                            rep.hasPendingQualifying
+                              ? 'bg-[#0F5132] text-white hover:bg-[#198754] active:scale-95'
+                              : rep.isCleared
+                              ? 'bg-white border border-gray-300 text-gray-700 hover:bg-gray-100'
+                              : 'bg-amber-100 text-amber-800 border border-amber-300 hover:bg-amber-200'
+                          }`}
+                          title={!repStatus.canClear ? repStatus.reason : undefined}
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          {rep.hasPendingQualifying
+                            ? `Clear ${rep.pendingQualifyingCount} Qualifying`
+                            : rep.isCleared
+                            ? 'Edit Note'
+                            : 'No Proof Yet'}
+                        </button>
+                      )}
 
                       {/* Admin Payout Button for this user */}
                       {isAdmin && rep.isCleared && (
@@ -1134,13 +1532,15 @@ export default function WeeklyAudit() {
                               setShowPayoutModal(true);
                             }}
                             className={`text-xs font-bold px-2.5 py-1.5 rounded flex items-center gap-1 shadow-2xs transition-all ${
-                              rep.isCommissionPaid 
-                                ? 'bg-emerald-700 text-white hover:bg-emerald-800'
-                                : 'bg-blue-600 text-white hover:bg-blue-700 animate-pulse active:scale-95'
+                              rep.hasUnpaidClearedCommission
+                                ? 'bg-blue-600 text-white hover:bg-blue-700 animate-pulse active:scale-95'
+                                : 'bg-emerald-700 text-white hover:bg-emerald-800'
                             }`}
                           >
                             <CreditCard className="w-3.5 h-3.5" />
-                            {rep.isCommissionPaid ? 'Edit Payout' : 'Pay ₦' + rep.commission.toLocaleString()}
+                            {rep.hasUnpaidClearedCommission
+                              ? `Pay ₦${rep.clearedUnpaidCommission.toLocaleString()} (${rep.clearedUnpaidCount})`
+                              : 'Edit Payout'}
                           </button>
                         )
                       )}
@@ -1275,37 +1675,58 @@ export default function WeeklyAudit() {
                         )}
                       </td>
                       <td className="px-4 py-3 text-center">
-                        {(isAuditor || isAdmin) ? (() => {
-                          const cannotVerify = isAuditor && (!hasProof || (inv.status || '').toLowerCase() !== 'paid');
-                          return (
-                            <button
-                              type="button"
-                              disabled={cannotVerify}
-                              onClick={() => handleToggleInvoiceVerified(inv)}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-bold transition-all shadow-xs ${
-                                cannotVerify
-                                  ? 'bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed opacity-60'
-                                  : isVerified 
-                                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                  : 'bg-gray-100 text-gray-600 hover:bg-gray-200 border border-gray-300'
-                              }`}
-                              title={
-                                cannotVerify 
-                                  ? !hasProof 
-                                    ? "Proof of payment must be attached before auditor can verify" 
-                                    : "Invoice must be marked as paid before auditor can verify"
-                                  : "Click to toggle auditor proof verification match"
-                              }
-                            >
-                              <Check className="w-3.5 h-3.5" />
-                              {isVerified ? 'Match Verified' : 'Verify Match'}
-                            </button>
-                          );
-                        })() : (
-                          <span className={`text-xs font-bold ${isVerified ? 'text-emerald-700' : 'text-gray-400'}`}>
-                            {isVerified ? '✓ Verified' : 'Pending'}
-                          </span>
-                        )}
+                        <div className="flex flex-col items-center gap-1">
+                          {(isAuditor || isAdmin) ? (() => {
+                            const cannotVerify = !isInvoiceQualifying(inv);
+                            return (
+                              <button
+                                type="button"
+                                disabled={cannotVerify}
+                                onClick={() => handleToggleInvoiceVerified(inv)}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-bold transition-all shadow-xs ${
+                                  cannotVerify
+                                    ? 'bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed opacity-60'
+                                    : isVerified 
+                                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                    : 'bg-gray-100 text-gray-600 hover:bg-gray-200 border border-gray-300'
+                                }`}
+                                title={
+                                  cannotVerify 
+                                    ? !hasProof 
+                                      ? "Proof of payment must be attached before verifying" 
+                                      : "Invoice must be marked as paid before verifying"
+                                    : "Click to toggle auditor proof verification match"
+                                }
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                {isVerified ? 'Match Verified' : 'Verify Match'}
+                              </button>
+                            );
+                          })() : (
+                            <span className={`text-xs font-bold ${isVerified ? 'text-emerald-700' : 'text-gray-400'}`}>
+                              {isVerified ? '✓ Verified' : 'Pending'}
+                            </span>
+                          )}
+
+                          {/* Per-invoice clearance & commission payout status pill */}
+                          {isInvoiceCommissionPaid(inv) ? (
+                            <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full">
+                              Commission Paid
+                            </span>
+                          ) : isInvoiceCleared(inv) ? (
+                            <span className="text-[10px] font-bold text-blue-800 bg-blue-100 px-2 py-0.5 rounded-full">
+                              Cleared • Ready to Pay
+                            </span>
+                          ) : isInvoiceQualifying(inv) ? (
+                            <span className="text-[10px] font-semibold text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-full">
+                              Meets Criteria
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                              {isInvoicePaid(inv) ? 'Pending Proof' : 'Unpaid • Pending'}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <Link
@@ -1435,19 +1856,23 @@ export default function WeeklyAudit() {
                 }}
                 disabled={repCommissionBreakdown.length === 0}
                 className={`px-5 py-3 rounded-lg text-sm font-bold flex items-center gap-2 shadow-sm transition-all disabled:opacity-50 ${
-                  isFullyCleared
+                  totalPendingQualifyingInvoices === 0 && isCleared
                     ? 'bg-white border-2 border-emerald-600 text-emerald-800 hover:bg-emerald-50'
                     : 'bg-[#0F5132] text-white hover:bg-[#198754] ring-2 ring-[#0F5132]/30 active:scale-95'
                 }`}
               >
                 <ShieldCheck className="w-5 h-5" />
-                {isFullyCleared ? '✓ All Reps Cleared (Update All)' : `Cleared — Approve All Reps (${totalRepsCount})`}
+                {totalPendingQualifyingInvoices > 0
+                  ? `Clear All Qualifying (${totalPendingQualifyingInvoices} inv)`
+                  : isFullyCleared
+                  ? '✓ All Invoices Cleared (Update Note)'
+                  : `Cleared (${totalClearedInvoicesInWeek}/${allWeekInvoices.length})`}
               </button>
             )}
 
             {/* Admin Payout Button */}
             {isAdmin && (
-              clearedRepsCount > 0 ? (
+              repsReadyForPayoutCount > 0 ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -1455,16 +1880,23 @@ export default function WeeklyAudit() {
                     setPayoutRefNote(currentAudit?.commissionPaidNote || '');
                     setShowPayoutModal(true);
                   }}
-                  className={`px-5 py-3 rounded-lg text-sm font-bold flex items-center gap-2 shadow-sm transition-all ${
-                    isFullyCommissionPaid
-                      ? 'bg-emerald-700 text-white hover:bg-emerald-800'
-                      : 'bg-blue-600 text-white hover:bg-blue-700 animate-pulse ring-2 ring-blue-400 active:scale-95'
-                  }`}
+                  className="px-5 py-3 rounded-lg text-sm font-bold flex items-center gap-2 shadow-sm transition-all bg-blue-600 text-white hover:bg-blue-700 animate-pulse ring-2 ring-blue-400 active:scale-95"
                 >
                   <CreditCard className="w-5 h-5" />
-                  {isFullyCommissionPaid 
-                    ? 'All Commissions Paid ✓' 
-                    : `Mark All Cleared as Paid (₦${clearedUnpaidCommission.toLocaleString()})`}
+                  Mark Cleared as Paid (₦{clearedUnpaidCommission.toLocaleString()} • {clearedUnpaidInvoicesCount} inv)
+                </button>
+              ) : clearedRepsCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedRepForAction('all');
+                    setPayoutRefNote(currentAudit?.commissionPaidNote || '');
+                    setShowPayoutModal(true);
+                  }}
+                  className="px-5 py-3 rounded-lg text-sm font-bold flex items-center gap-2 shadow-sm transition-all bg-emerald-700 text-white hover:bg-emerald-800"
+                >
+                  <CreditCard className="w-5 h-5" />
+                  All Cleared Commissions Paid ✓
                 </button>
               ) : (
                 <div className="px-4 py-2.5 bg-gray-100 text-gray-500 rounded-lg text-xs font-semibold flex items-center gap-2 border border-gray-200">
@@ -1477,7 +1909,7 @@ export default function WeeklyAudit() {
         </div>
       </div>
 
-      {/* Auditor Clear Modal (Per-User or Batch) */}
+      {/* Auditor Clear Modal (Per-User or Batch — Criteria-Based Non-Blocking) */}
       {showClearModal && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full overflow-hidden border border-gray-100">
@@ -1486,7 +1918,7 @@ export default function WeeklyAudit() {
                 <ShieldCheck className="w-6 h-6 text-[#0F5132]" />
                 <h3 className="text-lg font-bold text-gray-900">
                   {selectedRepForAction === 'all' 
-                    ? `Auditor Clearance: All Sales Reps — ${selectedWeek.label}` 
+                    ? `Auditor Clearance: Qualifying Invoices — ${selectedWeek.label}` 
                     : `Auditor Clearance: ${selectedRepForAction?.name} (@${selectedRepForAction?.username})`}
                 </h3>
               </div>
@@ -1502,21 +1934,35 @@ export default function WeeklyAudit() {
             </div>
 
             <div className="p-6 space-y-4">
-              {/* Clearance Eligibility Block for Auditor */}
               {(() => {
                 const eligibility = getClearanceEligibility(selectedRepForAction);
-                if (isAuditor && !eligibility.canClear) {
+                if (!eligibility.canClear) {
                   return (
                     <div className="p-4 bg-red-50 border border-red-300 rounded-lg text-xs space-y-1.5">
                       <div className="flex items-center gap-2 font-bold text-red-800 text-sm">
                         <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-                        <span>Clearance Blocked</span>
+                        <span>No Qualifying Invoices Ready Yet</span>
                       </div>
                       <p className="text-red-700 font-medium">
                         {eligibility.reason}
                       </p>
                       <p className="text-red-600 text-[11px] pt-1 border-t border-red-200">
-                        <strong>Auditor Policy:</strong> Auditors cannot clear unpaid invoices or invoices that do not have visible proof of payment attached. All invoices must be paid with visible proofs before clearance.
+                        <strong>Criteria:</strong> Only paid invoices with visible proof of payment attached can be cleared.
+                      </p>
+                    </div>
+                  );
+                }
+
+                if (eligibility.skippedCount > 0) {
+                  return (
+                    <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-lg text-xs space-y-1">
+                      <div className="flex items-center gap-2 font-bold text-amber-900">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                        <span>Partial Clearance Active (Non-Blocking)</span>
+                      </div>
+                      <p className="text-amber-800">
+                        <strong>{eligibility.pendingQualifyingCount > 0 ? eligibility.pendingQualifyingCount : eligibility.qualifyingCount}</strong> invoice(s) passed criteria and will be cleared now.{' '}
+                        <strong>{eligibility.skippedCount}</strong> invoice(s) that did not meet criteria will remain pending and will <strong>not</strong> delay payout for cleared invoices.
                       </p>
                     </div>
                   );
@@ -1526,27 +1972,27 @@ export default function WeeklyAudit() {
 
               <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg space-y-2">
                 <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-900">
-                  {selectedRepForAction === 'all' ? 'Weekly Audit Summary (All Reps)' : `Audit Summary for ${selectedRepForAction?.name}`}
+                  {selectedRepForAction === 'all' ? 'Qualifying Audit Summary (All Agents)' : `Qualifying Summary for ${selectedRepForAction?.name}`}
                 </h4>
                 {selectedRepForAction === 'all' ? (
                   <div className="grid grid-cols-2 gap-2 text-xs text-emerald-900">
-                    <div>• Total Invoices: <strong>{allWeekInvoices.length}</strong></div>
-                    <div>• Active Sales Reps: <strong>{totalRepsCount}</strong></div>
-                    <div>• Total Sales: <strong>₦{totalSales.toLocaleString()}</strong></div>
-                    <div>• Commission to Clear: <strong className="text-sm font-mono text-purple-700">₦{totalCommission.toLocaleString()}</strong></div>
+                    <div>• Ready to Clear Now: <strong>{totalPendingQualifyingInvoices} invoice(s)</strong></div>
+                    <div>• Already Cleared: <strong>{totalClearedInvoicesInWeek} invoice(s)</strong></div>
+                    <div>• Skipped (Pending Criteria): <strong>{totalNotMeetingCriteriaInWeek} invoice(s)</strong></div>
+                    <div>• New Commission to Clear: <strong className="text-sm font-mono text-purple-700">₦{totalPendingQualifyingCommission.toLocaleString()}</strong></div>
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 gap-2 text-xs text-emerald-900">
-                    <div>• Invoices in Week: <strong>{selectedRepForAction?.count}</strong></div>
-                    <div>• Proofs Uploaded: <strong>{selectedRepForAction?.proofsCount} / {selectedRepForAction?.count}</strong></div>
-                    <div>• Total Sales: <strong>₦{Number(selectedRepForAction?.totalSales || 0).toLocaleString()}</strong></div>
-                    <div>• Commission to Clear: <strong className="text-sm font-mono text-purple-700">₦{Number(selectedRepForAction?.commission || 0).toLocaleString()}</strong></div>
+                    <div>• Ready to Clear Now: <strong>{selectedRepForAction?.pendingQualifyingCount || 0} invoice(s)</strong></div>
+                    <div>• Already Cleared: <strong>{selectedRepForAction?.clearedCount || 0} invoice(s)</strong></div>
+                    <div>• Skipped (Pending Criteria): <strong>{selectedRepForAction?.notMeetingCriteriaCount || 0} invoice(s)</strong></div>
+                    <div>• Commission to Clear: <strong className="text-sm font-mono text-purple-700">₦{Number((selectedRepForAction?.pendingQualifyingCount > 0 ? selectedRepForAction?.pendingQualifyingCommission : selectedRepForAction?.clearedCommission) || 0).toLocaleString()}</strong></div>
                   </div>
                 )}
               </div>
 
               <p className="text-xs text-gray-600 leading-relaxed">
-                By marking {selectedRepForAction === 'all' ? 'all sales reps' : <strong>{selectedRepForAction?.name}</strong>} as <strong>Cleared</strong>, you confirm that payment proofs match the bank deposits for their invoices. Once cleared, the <strong>Admin will see {selectedRepForAction === 'all' ? 'them' : selectedRepForAction?.name} as cleared and will be able to mark commission as paid</strong>.
+                Only invoices that meet clearance criteria (paid with visible payment proof) will be marked <strong>Cleared</strong>. Once cleared, the <strong>Admin will be immediately notified to proceed with payment</strong> for those cleared invoices.
               </p>
 
               <div>
@@ -1557,7 +2003,7 @@ export default function WeeklyAudit() {
                   rows={3}
                   value={auditorNote}
                   onChange={(e) => setAuditorNote(e.target.value)}
-                  placeholder="e.g. Bank transfers and payment receipts inspected and matched successfully."
+                  placeholder="e.g. Verified payment proofs matched bank deposits for qualifying invoices."
                   className="w-full border border-gray-300 rounded-md p-2.5 text-sm outline-none focus:ring-2 focus:ring-[#198754] resize-none"
                 />
               </div>
@@ -1577,7 +2023,7 @@ export default function WeeklyAudit() {
               </button>
               {(() => {
                 const eligibility = getClearanceEligibility(selectedRepForAction);
-                const isBlocked = isAuditor && !eligibility.canClear;
+                const isBlocked = !eligibility.canClear;
 
                 return (
                   <button
@@ -1591,10 +2037,12 @@ export default function WeeklyAudit() {
                     {isClearing 
                       ? 'Clearing...' 
                       : isBlocked
-                      ? 'Clearance Blocked (Requirements Not Met)'
-                      : selectedRepForAction === 'all' 
-                      ? 'Confirm & Clear All Reps' 
-                      : `Confirm & Clear ${selectedRepForAction?.name || selectedRepForAction?.username}`}
+                      ? 'No Qualifying Invoices Yet'
+                      : eligibility.pendingQualifyingCount > 0
+                      ? selectedRepForAction === 'all'
+                        ? `Confirm & Clear ${eligibility.pendingQualifyingCount} Qualifying Invoice(s)`
+                        : `Confirm & Clear ${eligibility.pendingQualifyingCount} Invoice(s)`
+                      : 'Update Clearance Note'}
                   </button>
                 );
               })()}
@@ -1603,7 +2051,7 @@ export default function WeeklyAudit() {
         </div>
       )}
 
-      {/* Admin Payout Modal (Per-User or Batch) */}
+      {/* Admin Payout Modal (Per-User or Batch — Strictly Cleared Unpaid Invoices) */}
       {showPayoutModal && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full overflow-hidden border border-gray-100">
@@ -1612,7 +2060,7 @@ export default function WeeklyAudit() {
                 <CreditCard className="w-6 h-6 text-blue-700" />
                 <h3 className="text-lg font-bold text-gray-900">
                   {selectedRepForAction === 'all'
-                    ? `Mark Commission Paid: All Cleared Reps — ${selectedWeek.label}`
+                    ? `Mark Commission Paid: Cleared Agents — ${selectedWeek.label}`
                     : `Mark Commission Paid: ${selectedRepForAction?.name} (@${selectedRepForAction?.username})`}
                 </h3>
               </div>
@@ -1630,13 +2078,29 @@ export default function WeeklyAudit() {
             <div className="p-6 space-y-4">
               <div className="p-4 bg-purple-50 border border-purple-200 rounded-lg space-y-2">
                 <div className="flex justify-between items-center">
-                  <span className="text-xs font-bold uppercase tracking-wider text-purple-900">Commission Payout:</span>
+                  <span className="text-xs font-bold uppercase tracking-wider text-purple-900">
+                    Cleared Commission Payout:
+                  </span>
                   <span className="text-xl font-black font-mono text-purple-800">
-                    ₦{(selectedRepForAction === 'all' ? clearedUnpaidCommission : Number(selectedRepForAction?.commission || 0)).toLocaleString()}
+                    ₦{(
+                      selectedRepForAction === 'all'
+                        ? clearedUnpaidCommission
+                        : Number(
+                            selectedRepForAction?.hasUnpaidClearedCommission
+                              ? selectedRepForAction?.clearedUnpaidCommission
+                              : selectedRepForAction?.clearedCommission || 0
+                          )
+                    ).toLocaleString()}
                   </span>
                 </div>
                 {selectedRepForAction !== 'all' && (
                   <div className="text-xs text-purple-900 pt-1 border-t border-purple-200 space-y-0.5">
+                    <div>
+                      Paying <strong>{selectedRepForAction?.clearedUnpaidCount || 0}</strong> newly cleared invoice(s)
+                      {selectedRepForAction?.notMeetingCriteriaCount > 0 && (
+                        <span className="text-purple-700"> ({selectedRepForAction.notMeetingCriteriaCount} pending invoice(s) untouched)</span>
+                      )}
+                    </div>
                     <div>Cleared by Auditor: <strong>{selectedRepForAction?.clearedBy || 'Auditor'}</strong> on {selectedRepForAction?.clearedAt ? new Date(selectedRepForAction.clearedAt).toLocaleDateString() : 'N/A'}</div>
                     {selectedRepForAction?.auditorNote && (
                       <div>Auditor Note: <span className="italic">"{selectedRepForAction.auditorNote}"</span></div>
@@ -1648,16 +2112,19 @@ export default function WeeklyAudit() {
               {/* Breakdown per sales rep if paying all */}
               {selectedRepForAction === 'all' && (
                 <div>
-                  <p className="text-xs font-bold text-gray-700 uppercase mb-2">Cleared Sales Reps To Be Paid:</p>
+                  <p className="text-xs font-bold text-gray-700 uppercase mb-2">Cleared Sales Agents To Be Paid:</p>
                   <div className="max-h-40 overflow-y-auto divide-y divide-gray-100 border border-gray-200 rounded-md bg-gray-50/50">
-                    {repCommissionBreakdown.filter(r => r.isCleared).map(rep => (
+                    {repCommissionBreakdown.filter(r => r.isCleared && !r.isSalesRep).map(rep => (
                       <div key={rep.username} className="p-2.5 flex justify-between items-center text-xs">
                         <div>
                           <span className="font-bold text-gray-900">{rep.name}</span>
                           <span className="text-gray-500 ml-1">(@{rep.username})</span>
-                          {rep.isCommissionPaid && <span className="ml-1.5 text-[10px] text-emerald-700 font-bold bg-emerald-100 px-1.5 py-0.2 rounded">Already Paid</span>}
+                          <span className="text-gray-500 ml-1">• {rep.clearedUnpaidCount > 0 ? `${rep.clearedUnpaidCount} cleared inv` : `${rep.clearedCount} paid`}</span>
+                          {!rep.hasUnpaidClearedCommission && <span className="ml-1.5 text-[10px] text-emerald-700 font-bold bg-emerald-100 px-1.5 py-0.5 rounded">Already Paid</span>}
                         </div>
-                        <span className="font-mono font-bold text-purple-700">₦{rep.commission.toLocaleString()}</span>
+                        <span className="font-mono font-bold text-purple-700">
+                          ₦{(rep.hasUnpaidClearedCommission ? rep.clearedUnpaidCommission : rep.clearedCommission).toLocaleString()}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -1672,7 +2139,7 @@ export default function WeeklyAudit() {
                   rows={2}
                   value={payoutRefNote}
                   onChange={(e) => setPayoutRefNote(e.target.value)}
-                  placeholder={selectedRepForAction === 'all' ? "e.g. Bank transfer batch #TRF-99023 paid to all cleared reps." : `e.g. Bank transfer ref #TRF-88201 sent to ${selectedRepForAction?.name}'s account.`}
+                  placeholder={selectedRepForAction === 'all' ? "e.g. Bank transfer batch #TRF-99023 paid to all cleared agents." : `e.g. Bank transfer ref #TRF-88201 sent to ${selectedRepForAction?.name}'s account.`}
                   className="w-full border border-gray-300 rounded-md p-2.5 text-sm outline-none focus:ring-2 focus:ring-[#198754] resize-none"
                 />
               </div>
@@ -1700,7 +2167,7 @@ export default function WeeklyAudit() {
                 {isPayingCommission 
                   ? 'Processing Payout...' 
                   : selectedRepForAction === 'all' 
-                  ? 'Confirm All Cleared Commissions Paid' 
+                  ? 'Confirm Cleared Commissions Paid' 
                   : `Confirm Commission Paid for ${selectedRepForAction?.name || selectedRepForAction?.username}`}
               </button>
             </div>
@@ -1717,12 +2184,10 @@ export default function WeeklyAudit() {
         isAuditor={isAuditor}
         currentUsername={user?.username}
         isAudited={Boolean(
-          viewingProof?.auditStatus === 'cleared' || 
-          viewingProof?.auditorVerified || 
-          viewingProof?.isLocked || 
-          viewingProof?.proofLocked ||
-          currentAudit?.status === 'cleared' || 
-          currentAudit?.reps?.[viewingProof?.createdBy]?.status === 'cleared'
+          isInvoiceCleared(viewingProof) ||
+          viewingProof?.auditorVerified ||
+          viewingProof?.isLocked ||
+          viewingProof?.proofLocked
         )}
         onToggleVerified={handleToggleInvoiceVerified}
       />

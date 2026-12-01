@@ -29,27 +29,26 @@ export default function InvoiceView() {
           .maybeSingle();
 
         if (invData) {
-          // Resolve creator phone assigned to user during account creation
+          // Resolve creator phone & role assigned to user during account creation
           let repPhone = '';
+          let repRole = '';
           if (invData.created_by) {
             const { data: creatorUser } = await supabase
               .from('users')
-              .select('phone')
+              .select('phone, role')
               .eq('username', invData.created_by)
               .maybeSingle();
-            if (creatorUser?.phone) {
-              repPhone = creatorUser.phone;
-            }
+            if (creatorUser?.phone) repPhone = creatorUser.phone;
+            if (creatorUser?.role) repRole = creatorUser.role;
           }
-          if (!repPhone && invData.created_by_email) {
+          if ((!repPhone || !repRole) && invData.created_by_email) {
             const { data: creatorUser2 } = await supabase
               .from('users')
-              .select('phone')
+              .select('phone, role')
               .ilike('name', invData.created_by_email)
               .maybeSingle();
-            if (creatorUser2?.phone) {
-              repPhone = creatorUser2.phone;
-            }
+            if (!repPhone && creatorUser2?.phone) repPhone = creatorUser2.phone;
+            if (!repRole && creatorUser2?.role) repRole = creatorUser2.role;
           }
 
           setInvoice({
@@ -78,6 +77,7 @@ export default function InvoiceView() {
             createdBy: invData.created_by,
             createdByEmail: invData.created_by_email,
             repPhone: repPhone,
+            repRole: repRole,
             issueDate: invData.issue_date,
             dueDate: invData.due_date,
             createdAt: invData.created_at

@@ -110,6 +110,10 @@ export default function Invoices() {
           query = query.eq('created_by', user.username);
         }
 
+        if (isAuditor) {
+          query = query.eq('status', 'paid');
+        }
+
         const { data, error } = await query;
         if (error) throw error;
 
@@ -144,7 +148,13 @@ export default function Invoices() {
         }));
 
         if (isAuditor) {
-          formatted = formatted.filter((inv: any) => (inv.status || '').toLowerCase() === 'paid');
+          formatted = formatted.filter((inv: any) => {
+            if ((inv.status || '').toLowerCase() !== 'paid') return false;
+            const creatorKey = (inv.createdBy || '').toLowerCase();
+            const creatorRole = userMap[creatorKey]?.role;
+            if (creatorRole === 'sales_rep' || inv.profitStatus === 'salaried_staff') return false;
+            return true;
+          });
         }
 
         setInvoices(formatted);
@@ -171,41 +181,50 @@ export default function Invoices() {
     }
   };
 
-  // Comprehensive check to determine if an invoice has been officially cleared/locked by auditor
+  // Per-invoice check: partial clearance only locks invoices that were actually cleared,
+  // leaving unpaid or missing-proof invoices unlocked so sales agents can still upload proof.
   const isInvoiceAudited = (inv: any): boolean => {
     if (!inv) return false;
-    // If invoice is unpaid, it is never locked for initial proof upload
-    if ((inv.status || 'unpaid') === 'unpaid' && !inv.auditStatus && !inv.auditorVerified) {
+    // Unpaid invoices or invoices without proof are never locked for upload
+    const isPaid = (inv.status || 'unpaid').toLowerCase() === 'paid';
+    const hasProof = Boolean(inv.proofOfPayment && String(inv.proofOfPayment).trim().length > 0);
+    if (!isPaid && !inv.auditStatus && !inv.auditorVerified) {
       return false;
     }
 
-    // 1. Direct flags on invoice document
+    // 1. Direct per-invoice flags
     if (
-      inv.auditStatus === 'cleared' || 
-      inv.auditorVerified === true || 
-      inv.auditClearedAt || 
+      inv.auditStatus === 'cleared' ||
+      inv.profitStatus === 'cleared' ||
+      inv.profitStatus === 'paid' ||
+      inv.profitStatus === 'confirmed' ||
+      inv.auditorVerified === true ||
+      inv.auditClearedAt ||
       inv.isLocked === true ||
       inv.proofLocked === true
     ) {
       return true;
     }
 
-    // 2. Check weekly_audits collection for this invoice's week & creator
+    // 2. Check weekly_audits clearedInvoiceIds (or legacy week-level clearance only for qualifying invoices)
     const invDate = inv.issueDate || (inv.createdAt ? inv.createdAt.slice(0, 10) : '');
     if (invDate) {
       try {
         const weekKey = getWeekInfo(invDate).weekKey;
         const auditDoc = weeklyAudits[`audit_${weekKey}`];
         if (auditDoc) {
-          if (auditDoc.status === 'cleared' || auditDoc.status === 'commission_paid') {
-            return true;
-          }
           const repKey = inv.createdBy;
-          if (repKey && auditDoc.reps?.[repKey]) {
-            const repAudit = auditDoc.reps[repKey];
-            if (repAudit.status === 'cleared' || repAudit.status === 'commission_paid' || repAudit.clearedAt) {
+          const repAudit = repKey ? auditDoc.reps?.[repKey] : null;
+          if (repAudit) {
+            if (Array.isArray(repAudit.clearedInvoiceIds)) {
+              return repAudit.clearedInvoiceIds.includes(inv.id);
+            }
+            // Legacy fallback when clearedInvoiceIds was not recorded: only lock if paid & has proof
+            if (isPaid && hasProof && (repAudit.status === 'cleared' || repAudit.status === 'commission_paid')) {
               return true;
             }
+          } else if (isPaid && hasProof && (auditDoc.status === 'cleared' || auditDoc.status === 'commission_paid')) {
+            return true;
           }
         }
       } catch {

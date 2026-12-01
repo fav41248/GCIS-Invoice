@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { supabase } from '../supabase';
 import { useAuth } from '../AuthContext';
 import toast from 'react-hot-toast';
-import { FileText, Clock, ShieldCheck, CheckCircle2, CreditCard, Calendar, ChevronLeft, ChevronRight, AlertTriangle, RefreshCw } from 'lucide-react';
+import { FileText, Clock, ShieldCheck, CheckCircle2, CreditCard, Calendar, ChevronLeft, ChevronRight, AlertTriangle, RefreshCw, Bell, ArrowRight } from 'lucide-react';
 import { BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { getWeekInfo, shiftWeek, getRecentWeeksList, isDateInWeek, WeekInfo } from '../lib/dateUtils';
 
@@ -12,6 +12,7 @@ export default function Dashboard() {
   const { user, isAdmin, isAuditor, isSalesRep, isSalesAgent, canViewCommission } = useAuth();
   const [invoices, setInvoices] = useState<any[]>([]);
   const [weeklyAudits, setWeeklyAudits] = useState<any[]>([]);
+  const [usersMap, setUsersMap] = useState<Record<string, { name: string; role: string }>>({});
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -63,36 +64,105 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchDashboardData();
+    const handleAuditUpdate = () => {
+      fetchDashboardData();
+    };
+    window.addEventListener('gcis-audit-updated', handleAuditUpdate);
+    return () => window.removeEventListener('gcis-audit-updated', handleAuditUpdate);
   }, [user, isAdmin, isAuditor]);
 
   useEffect(() => {
     if (!user || (!isAdmin && !isAuditor)) return;
-    const fetchAudits = async () => {
+    const fetchAuditsAndUsers = async () => {
       try {
-        const { data } = await supabase.from('weekly_audits').select('*');
-        if (data) {
-          setWeeklyAudits(data.map(d => ({ id: d.week_key, ...d })));
+        const [{ data: auditData }, { data: usersData }] = await Promise.all([
+          supabase.from('weekly_audits').select('*'),
+          supabase.from('users').select('username, name, role')
+        ]);
+        if (auditData) {
+          setWeeklyAudits(auditData.map(d => ({ id: d.week_key, ...d })));
+        }
+        if (usersData) {
+          const map: Record<string, { name: string; role: string }> = {};
+          usersData.forEach((u: any) => {
+            if (u.username) {
+              map[u.username.toLowerCase()] = { name: u.name || u.username, role: u.role || 'sales_agent' };
+            }
+          });
+          setUsersMap(map);
         }
       } catch (err) {
         console.warn("Error loading weekly audits on dashboard:", err);
       }
     };
-    fetchAudits();
+    fetchAuditsAndUsers();
+    window.addEventListener('gcis-audit-updated', fetchAuditsAndUsers);
+    return () => window.removeEventListener('gcis-audit-updated', fetchAuditsAndUsers);
   }, [user, isAdmin, isAuditor]);
 
-  const clearedWeeksPendingPayout = useMemo(() => {
-    return weeklyAudits.filter(a => {
-      if ((a.status === 'cleared' || a.clearedAt) && a.commissionStatus !== 'paid' && a.status !== 'commission_paid') {
-        return true;
-      }
-      if (a.reps && typeof a.reps === 'object') {
-        return Object.values(a.reps).some((r: any) => 
-          (r.status === 'cleared' || r.clearedAt) && r.commissionStatus !== 'paid' && r.status !== 'commission_paid'
-        );
-      }
-      return false;
+  // Accurately compute all sales agents cleared by Auditor whose cleared commission is still awaiting Admin payment
+  const pendingClearedPayouts = useMemo(() => {
+    if (!isAdmin) return [];
+    const auditByWeek: Record<string, any> = {};
+    weeklyAudits.forEach(a => {
+      auditByWeek[a.week_key || a.id] = a;
     });
-  }, [weeklyAudits]);
+
+    const groups: Record<string, {
+      key: string;
+      weekKey: string;
+      weekLabel: string;
+      username: string;
+      name: string;
+      clearedInvoiceCount: number;
+      amountDue: number;
+      clearedBy: string;
+      clearedAt?: string;
+    }> = {};
+
+    invoices.forEach(inv => {
+      const isPaid = (inv.status || '').toLowerCase() === 'paid';
+      const isCleared = inv.auditStatus === 'cleared' || inv.profitStatus === 'cleared';
+      const isCommissionPaid = inv.profitStatus === 'paid' || inv.profitStatus === 'confirmed';
+      if (!isPaid || !isCleared || isCommissionPaid || inv.profitStatus === 'salaried_staff') return;
+
+      const repKey = inv.createdBy || 'Unknown';
+      const userInfo = usersMap[repKey.toLowerCase()];
+      if (userInfo?.role === 'sales_rep') return;
+
+      const invDate = inv.issueDate || (inv.createdAt ? inv.createdAt.slice(0, 10) : '');
+      const weekInfo = getWeekInfo(invDate || new Date());
+      const groupKey = `${weekInfo.weekKey}__${repKey}`;
+      const auditDoc = auditByWeek[`audit_${weekInfo.weekKey}`];
+      const repAudit = auditDoc?.reps?.[repKey];
+
+      if (!groups[groupKey]) {
+        groups[groupKey] = {
+          key: groupKey,
+          weekKey: weekInfo.weekKey,
+          weekLabel: weekInfo.label,
+          username: repKey,
+          name: userInfo?.name || repAudit?.name || inv.createdByEmail || repKey,
+          clearedInvoiceCount: 0,
+          amountDue: 0,
+          clearedBy: repAudit?.clearedBy || auditDoc?.clearedBy || 'Auditor',
+          clearedAt: repAudit?.clearedAt || auditDoc?.updated_at
+        };
+      }
+      groups[groupKey].clearedInvoiceCount += 1;
+      groups[groupKey].amountDue += Number(inv.profitTotal || 0);
+    });
+
+    return Object.values(groups).sort((a, b) => {
+      if (a.clearedAt && b.clearedAt) return b.clearedAt.localeCompare(a.clearedAt);
+      return b.weekKey.localeCompare(a.weekKey);
+    });
+  }, [isAdmin, invoices, weeklyAudits, usersMap]);
+
+  const totalPendingClearedCommission = useMemo(
+    () => pendingClearedPayouts.reduce((sum, p) => sum + p.amountDue, 0),
+    [pendingClearedPayouts]
+  );
 
   // Filtered invoices based on timeViewMode ('week' vs 'all')
   const filteredInvoices = useMemo(() => {
@@ -179,37 +249,71 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* Admin Alert: Weekly Audit Cleared Waiting for Payout */}
-      {isAdmin && clearedWeeksPendingPayout.length > 0 && (
-        <div className="mb-8 bg-gradient-to-r from-[#0F5132] to-[#198754] text-white p-5 rounded-xl shadow-md border border-emerald-600 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5">
-            <div className="p-3 bg-white/20 rounded-xl shrink-0">
-              <ShieldCheck className="w-7 h-7 text-white" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="bg-white text-[#0F5132] text-[10px] uppercase font-black px-2 py-0.5 rounded-full shadow-xs">
-                  Auditor Cleared
-                </span>
-                <span className="text-xs text-emerald-100 font-semibold">
-                  {clearedWeeksPendingPayout.length} Week(s) Ready for Commission Payout
+      {/* Admin Alert: Auditor Cleared Sales Agents Waiting for Payout */}
+      {isAdmin && pendingClearedPayouts.length > 0 && (
+        <div className="mb-8 bg-gradient-to-r from-[#0F5132] to-[#198754] text-white rounded-xl shadow-md border border-emerald-600 overflow-hidden">
+          <div className="p-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-white/15">
+            <div className="flex items-center gap-3.5">
+              <div className="p-3 bg-white/20 rounded-xl shrink-0 relative">
+                <Bell className="w-7 h-7 text-white" />
+                <span className="absolute -top-1 -right-1 w-5 h-5 bg-amber-400 text-[#0F5132] text-[10px] font-black rounded-full flex items-center justify-center shadow">
+                  {pendingClearedPayouts.length}
                 </span>
               </div>
-              <h3 className="font-bold text-lg mt-0.5 tracking-tight text-white">
-                Auditor Has Cleared Weekly Invoices &amp; Verified Proofs
-              </h3>
-              <p className="text-xs text-emerald-100 max-w-2xl mt-0.5 leading-relaxed">
-                The Auditor inspected and approved {clearedWeeksPendingPayout.map(w => w.label || w.weekKey).join(', ')}. Total cleared commission awaiting payout: <strong className="text-white font-mono">₦{clearedWeeksPendingPayout.reduce((s, w) => s + Number(w.totalCommission || 0), 0).toLocaleString()}</strong>.
-              </p>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="bg-amber-300 text-[#0F5132] text-[10px] uppercase font-black px-2 py-0.5 rounded-full shadow-xs">
+                    Auditor Cleared • Action Needed
+                  </span>
+                  <span className="text-xs text-emerald-100 font-semibold">
+                    {pendingClearedPayouts.length} Cleared Payout{pendingClearedPayouts.length > 1 ? 's' : ''} Ready for Payment
+                  </span>
+                </div>
+                <h3 className="font-bold text-lg mt-0.5 tracking-tight text-white">
+                  Sales Agents Cleared by Auditor — Proceed with Payment
+                </h3>
+                <p className="text-xs text-emerald-100 max-w-2xl mt-0.5 leading-relaxed">
+                  Total cleared commission awaiting disbursement:{' '}
+                  <strong className="text-white font-mono text-sm">₦{totalPendingClearedCommission.toLocaleString()}</strong>. Select an agent below to proceed directly to payment.
+                </p>
+              </div>
             </div>
+            <Link
+              to="/audit"
+              className="px-5 py-2.5 bg-white text-[#0F5132] hover:bg-emerald-50 rounded-lg text-sm font-bold shadow-md transition-all whitespace-nowrap flex items-center gap-2 shrink-0 active:scale-95"
+            >
+              <CreditCard className="w-4 h-4 text-[#0F5132]" />
+              Open Payout Hub
+            </Link>
           </div>
-          <Link
-            to="/audit"
-            className="px-5 py-2.5 bg-white text-[#0F5132] hover:bg-emerald-50 rounded-lg text-sm font-bold shadow-md transition-all whitespace-nowrap flex items-center gap-2 shrink-0 active:scale-95"
-          >
-            <CreditCard className="w-4 h-4 text-[#0F5132]" />
-            Mark Commission Paid
-          </Link>
+
+          <div className="p-4 bg-black/10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {pendingClearedPayouts.map(item => (
+              <Link
+                key={item.key}
+                to={`/audit?week=${encodeURIComponent(item.weekKey)}&rep=${encodeURIComponent(item.username)}`}
+                className="bg-white/95 hover:bg-white text-gray-900 rounded-lg p-3 shadow-xs transition-all flex items-center justify-between gap-3 group"
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-gray-900 truncate">
+                    {item.name} <span className="text-[11px] font-normal text-gray-500">@{item.username}</span>
+                  </p>
+                  <p className="text-[11px] font-semibold text-emerald-800 truncate">{item.weekLabel}</p>
+                  <p className="text-[11px] text-gray-500">
+                    {item.clearedInvoiceCount} cleared invoice{item.clearedInvoiceCount > 1 ? 's' : ''} • by {item.clearedBy}
+                  </p>
+                </div>
+                <div className="text-right shrink-0">
+                  <span className="block text-sm font-black font-mono text-purple-800">
+                    ₦{item.amountDue.toLocaleString()}
+                  </span>
+                  <span className="inline-flex items-center gap-0.5 text-[11px] font-bold text-blue-600 group-hover:underline">
+                    Pay Now <ArrowRight className="w-3 h-3" />
+                  </span>
+                </div>
+              </Link>
+            ))}
+          </div>
         </div>
       )}
 
