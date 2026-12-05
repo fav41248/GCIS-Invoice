@@ -197,7 +197,6 @@ export default function Invoices() {
       inv.auditStatus === 'cleared' ||
       inv.profitStatus === 'cleared' ||
       inv.profitStatus === 'paid' ||
-      inv.profitStatus === 'confirmed' ||
       inv.auditorVerified === true ||
       inv.auditClearedAt ||
       inv.isLocked === true ||
@@ -313,7 +312,7 @@ export default function Invoices() {
 
       const updateData = {
         status: 'paid',
-        profit_status: 'confirmed',
+        profit_status: selectedInvoiceForPayment.profitStatus && selectedInvoiceForPayment.profitStatus !== 'confirmed' ? selectedInvoiceForPayment.profitStatus : 'unpaid',
         ...serialized.db,
         proof_note: proofNote.trim() || selectedInvoiceForPayment.proofNote || ''
       };
@@ -328,7 +327,7 @@ export default function Invoices() {
       setInvoices(prev => prev.map(inv => inv.id === selectedInvoiceForPayment.id ? {
         ...inv,
         status: 'paid',
-        profitStatus: 'confirmed',
+        profitStatus: updateData.profit_status,
         ...serialized.ui,
         proofNote: updateData.proof_note
       } : inv));

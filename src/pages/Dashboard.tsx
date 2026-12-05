@@ -123,7 +123,7 @@ export default function Dashboard() {
     invoices.forEach(inv => {
       const isPaid = (inv.status || '').toLowerCase() === 'paid';
       const isCleared = inv.auditStatus === 'cleared' || inv.profitStatus === 'cleared';
-      const isCommissionPaid = inv.profitStatus === 'paid' || inv.profitStatus === 'confirmed';
+      const isCommissionPaid = inv.profitStatus === 'paid';
       if (!isPaid || !isCleared || isCommissionPaid || inv.profitStatus === 'salaried_staff') return;
 
       const repKey = inv.createdBy || 'Unknown';
@@ -179,15 +179,11 @@ export default function Dashboard() {
 
   const totalProfit = filteredInvoices.reduce((sum, inv) => sum + (inv.profitTotal || 0), 0);
   const profitPaidByAdmin = filteredInvoices.filter(i => 
-    isAdmin 
-      ? (i.profitStatus === 'paid' || i.profitStatus === 'pending' || i.profitStatus === 'confirmed')
-      : (i.profitStatus === 'confirmed')
+    i.profitStatus === 'paid'
   ).reduce((sum, inv) => sum + (inv.profitTotal || 0), 0);
 
   const profitUnpaidByAdmin = filteredInvoices.filter(i => 
-    isAdmin 
-      ? (!i.profitStatus || i.profitStatus === 'unpaid')
-      : (i.profitStatus !== 'confirmed')
+    !i.profitStatus || i.profitStatus === 'unpaid' || i.profitStatus === 'cleared'
   ).reduce((sum, inv) => sum + (inv.profitTotal || 0), 0);
 
   

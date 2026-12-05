@@ -29,20 +29,65 @@ import { getWeekInfo, getWeekInfoFromWeekKey, shiftWeek, getRecentWeeksList, isD
 import { exportToCSV } from '../lib/utils';
 import { ProofViewerModal } from '../components/ProofViewerModal';
 
-// Per-invoice criteria helpers
-const isInvoicePaid = (inv: any): boolean => (inv?.status || '').toLowerCase() === 'paid';
-const hasInvoiceProof = (inv: any): boolean => Boolean(inv?.proofOfPayment && String(inv.proofOfPayment).trim().length > 0);
-const isInvoiceQualifying = (inv: any): boolean => isInvoicePaid(inv) && hasInvoiceProof(inv);
-const isInvoiceCommissionPaid = (inv: any): boolean => inv?.profitStatus === 'paid' || inv?.profitStatus === 'confirmed';
-const isInvoiceCleared = (inv: any): boolean =>
-  inv?.auditStatus === 'cleared' ||
-  inv?.profitStatus === 'cleared' ||
-  inv?.profitStatus === 'paid' ||
-  inv?.profitStatus === 'confirmed';
-
 export default function WeeklyAudit() {
   const { user, isAdmin, isAuditor } = useAuth();
   const [searchParams] = useSearchParams();
+
+  // Per-invoice criteria helpers
+  const isInvoicePaid = (inv: any): boolean => (inv?.status || '').toLowerCase() === 'paid';
+  const hasInvoiceProof = (inv: any): boolean => Boolean(inv?.proofOfPayment && String(inv.proofOfPayment).trim().length > 0);
+  const isInvoiceQualifying = (inv: any): boolean => isInvoicePaid(inv) && hasInvoiceProof(inv);
+
+  const isInvoiceCommissionPaid = (inv: any): boolean => {
+    if (!inv) return false;
+    if (inv.profitStatus === 'paid') return true;
+    if (inv.profitStatus === 'confirmed') {
+      const invDate = inv.issueDate || (inv.createdAt ? inv.createdAt.slice(0, 10) : '');
+      if (invDate && weeklyAudits) {
+        try {
+          const weekKey = getWeekInfo(invDate).weekKey;
+          const auditDoc = weeklyAudits[`audit_${weekKey}`];
+          if (auditDoc) {
+            if (auditDoc.status === 'commission_paid' || auditDoc.commissionStatus === 'paid') return true;
+            const repKey = inv.createdBy;
+            if (repKey && auditDoc.reps?.[repKey]) {
+              const repAudit = auditDoc.reps[repKey];
+              if (repAudit.commissionStatus === 'paid' || repAudit.status === 'commission_paid') return true;
+            }
+          }
+        } catch {}
+      }
+      return false;
+    }
+    return false;
+  };
+
+  const isInvoiceCleared = (inv: any): boolean => {
+    if (!inv) return false;
+    if (inv.auditStatus === 'cleared' || inv.profitStatus === 'cleared' || inv.profitStatus === 'paid') {
+      return true;
+    }
+    if (inv.profitStatus === 'confirmed') {
+      const invDate = inv.issueDate || (inv.createdAt ? inv.createdAt.slice(0, 10) : '');
+      if (invDate && weeklyAudits) {
+        try {
+          const weekKey = getWeekInfo(invDate).weekKey;
+          const auditDoc = weeklyAudits[`audit_${weekKey}`];
+          if (auditDoc) {
+            if (auditDoc.status === 'cleared' || auditDoc.status === 'commission_paid') return true;
+            const repKey = inv.createdBy;
+            if (repKey && auditDoc.reps?.[repKey]) {
+              const repAudit = auditDoc.reps[repKey];
+              if (repAudit.status === 'cleared' || repAudit.status === 'commission_paid' || repAudit.clearedAt) return true;
+              if (Array.isArray(repAudit.clearedInvoiceIds) && repAudit.clearedInvoiceIds.includes(inv.id)) return true;
+            }
+          }
+        } catch {}
+      }
+      return false;
+    }
+    return false;
+  };
   
   // Current selected week (supports deep link ?week=YYYY-Www)
   const [selectedWeek, setSelectedWeek] = useState<WeekInfo>(() => {
@@ -325,6 +370,14 @@ export default function WeeklyAudit() {
     () => adminPendingPayoutQueue.reduce((sum, item) => sum + item.unpaidClearedCommission, 0),
     [adminPendingPayoutQueue]
   );
+
+  const currentWeekPendingPayouts = useMemo(() => {
+    return adminPendingPayoutQueue.filter(item => item.weekKey === selectedWeek.weekKey);
+  }, [adminPendingPayoutQueue, selectedWeek]);
+
+  const otherWeeksPendingPayouts = useMemo(() => {
+    return adminPendingPayoutQueue.filter(item => item.weekKey !== selectedWeek.weekKey);
+  }, [adminPendingPayoutQueue, selectedWeek]);
 
   // Rep commission breakdown enriched with per-invoice partial clearance & payout metrics
   const repCommissionBreakdown = useMemo(() => {
@@ -1036,43 +1089,40 @@ export default function WeeklyAudit() {
         </div>
       </div>
 
-      {/* Admin Live Notification Queue: All Cleared Sales Agents Awaiting Payment Across ALL Weeks */}
-      {isAdmin && adminPendingPayoutQueue.length > 0 && (
+      {/* Admin Live Notification Queue: Current Week Payouts */}
+      {isAdmin && currentWeekPendingPayouts.length > 0 && (
         <div className="bg-gradient-to-r from-[#0F5132] to-[#198754] text-white rounded-xl border border-emerald-600 shadow-md overflow-hidden">
           <div className="p-5 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-white/15">
             <div className="flex items-start gap-3.5">
               <div className="p-2.5 bg-white/15 rounded-xl shrink-0 relative">
                 <Bell className="w-6 h-6 text-white" />
                 <span className="absolute -top-1 -right-1 w-5 h-5 bg-amber-400 text-[#0F5132] text-[10px] font-black rounded-full flex items-center justify-center shadow">
-                  {adminPendingPayoutQueue.length}
+                  {currentWeekPendingPayouts.length}
                 </span>
               </div>
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="bg-amber-300 text-[#0F5132] text-[10px] uppercase font-black px-2 py-0.5 rounded-full">
-                    Action Required • Auditor Cleared
+                    Action Required • {selectedWeek.label}
                   </span>
                   <span className="text-xs text-emerald-100 font-semibold">
-                    {adminPendingPayoutQueue.length} Cleared Payout{adminPendingPayoutQueue.length > 1 ? 's' : ''} Ready Across All Weeks
+                    {currentWeekPendingPayouts.length} Cleared Payout{currentWeekPendingPayouts.length > 1 ? 's' : ''} Ready for This Week
                   </span>
                 </div>
                 <h2 className="text-lg font-bold text-white mt-0.5">
-                  Sales Agents Cleared by Auditor — Ready for Payment
+                  Sales Agents Cleared by Auditor for {selectedWeek.label} — Ready for Payment
                 </h2>
                 <p className="text-xs text-emerald-100 mt-0.5">
-                  The Auditor has cleared qualifying invoices for the agent(s) below. Proceed to disburse their cleared commissions totaling{' '}
-                  <strong className="text-white font-mono text-sm">₦{totalPendingPayoutAcrossAllWeeks.toLocaleString()}</strong>.
+                  Proceed to disburse cleared commissions for {selectedWeek.label} totaling{' '}
+                  <strong className="text-white font-mono text-sm">₦{currentWeekPendingPayouts.reduce((s, p) => s + p.unpaidClearedCommission, 0).toLocaleString()}</strong>.
                 </p>
               </div>
             </div>
           </div>
 
           <div className="p-4 bg-black/10 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {adminPendingPayoutQueue.map(item => {
-              const isCurrentWeek = item.weekKey === selectedWeek.weekKey;
-              const matchingRep = isCurrentWeek
-                ? repCommissionBreakdown.find(r => r.username === item.username)
-                : null;
+            {currentWeekPendingPayouts.map(item => {
+              const matchingRep = repCommissionBreakdown.find(r => r.username === item.username);
 
               return (
                 <div
@@ -1085,12 +1135,8 @@ export default function WeeklyAudit() {
                         <span className="font-bold text-sm text-gray-900 truncate">{item.name}</span>
                         <span className="text-[11px] text-gray-500">@{item.username}</span>
                       </div>
-                      <p className="text-[11px] font-semibold text-emerald-800 mt-0.5">
-                        {item.weekInfo.label}
-                      </p>
                       <p className="text-[11px] text-gray-500 mt-0.5">
                         {item.clearedInvoiceCount} cleared invoice{item.clearedInvoiceCount > 1 ? 's' : ''} • Cleared by {item.clearedBy}
-                        {item.clearedAt ? ` on ${new Date(item.clearedAt).toLocaleDateString()}` : ''}
                       </p>
                     </div>
                     <div className="text-right shrink-0">
@@ -1108,7 +1154,7 @@ export default function WeeklyAudit() {
                   )}
 
                   <div className="flex items-center gap-2 pt-1">
-                    {isCurrentWeek && matchingRep ? (
+                    {matchingRep ? (
                       <button
                         type="button"
                         onClick={() => {
@@ -1120,27 +1166,69 @@ export default function WeeklyAudit() {
                         className="w-full px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shadow-xs"
                       >
                         <CreditCard className="w-3.5 h-3.5" />
-                        Proceed to Pay ₦{item.unpaidClearedCommission.toLocaleString()}
+                        Pay ₦{item.unpaidClearedCommission.toLocaleString()}
                       </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedWeek(item.weekInfo);
-                          setSelectedRep(item.username);
-                        }}
-                        className="w-full px-3 py-1.5 bg-[#0F5132] hover:bg-[#198754] text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shadow-xs"
-                      >
-                        Open Week &amp; Pay
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               );
             })}
           </div>
         </div>
+      )}
+
+      {/* Admin Live Notification Queue: Other / Previous Weeks Payouts */}
+      {isAdmin && otherWeeksPendingPayouts.length > 0 && (
+        <details className="bg-white rounded-xl border border-gray-200 shadow-xs overflow-hidden group">
+          <summary className="p-4 bg-gray-50 hover:bg-gray-100 cursor-pointer flex items-center justify-between text-xs font-bold text-gray-700 transition-colors">
+            <span className="flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-emerald-700" />
+              Pending Payouts From Previous / Other Weeks ({otherWeeksPendingPayouts.length} agent(s) • ₦{otherWeeksPendingPayouts.reduce((s, p) => s + p.unpaidClearedCommission, 0).toLocaleString()})
+            </span>
+            <span className="text-emerald-700 group-open:rotate-180 transition-transform">▼</span>
+          </summary>
+          <div className="p-4 bg-white border-t border-gray-200 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {otherWeeksPendingPayouts.map(item => (
+              <div
+                key={item.key}
+                className="bg-gray-50 rounded-lg p-3.5 border border-gray-200 flex flex-col justify-between gap-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-bold text-sm text-gray-900 truncate">{item.name}</span>
+                      <span className="text-[11px] text-gray-500">@{item.username}</span>
+                    </div>
+                    <p className="text-[11px] font-bold text-emerald-800 mt-0.5">
+                      {item.weekInfo.label}
+                    </p>
+                    <p className="text-[11px] text-gray-500 mt-0.5">
+                      {item.clearedInvoiceCount} cleared invoice{item.clearedInvoiceCount > 1 ? 's' : ''} • Cleared by {item.clearedBy}
+                    </p>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span className="text-[10px] uppercase font-bold text-purple-600 block">To Pay</span>
+                    <span className="text-base font-black font-mono text-purple-800">
+                      ₦{item.unpaidClearedCommission.toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedWeek(item.weekInfo);
+                    setSelectedRep(item.username);
+                  }}
+                  className="w-full px-3 py-1.5 bg-[#0F5132] hover:bg-[#198754] text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shadow-xs"
+                >
+                  Switch to {item.weekInfo.weekKey} &amp; Pay
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </details>
       )}
 
       {/* Week Status & Action Banner */}

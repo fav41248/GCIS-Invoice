@@ -49,7 +49,7 @@ const Layout = ({ children }: { children: React.ReactNode }) => {
       const pendingAgentWeeks = new Set<string>();
       (invData || []).forEach((inv: any) => {
         const profitStatus = inv.profit_status || '';
-        if (profitStatus === 'paid' || profitStatus === 'confirmed' || profitStatus === 'salaried_staff') return;
+        if (profitStatus === 'paid' || profitStatus === 'salaried_staff') return;
         const repKey = (inv.created_by || '').toLowerCase();
         if (!repKey || salesRepSet.has(repKey)) return;
         const invDate = inv.issue_date || (inv.created_at ? String(inv.created_at).slice(0, 10) : '');
